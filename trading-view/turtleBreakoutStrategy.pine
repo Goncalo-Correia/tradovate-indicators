@@ -1,0 +1,116 @@
+//@version=6
+// ============================================================================
+// Turtle Breakout Strategy — TradingView (Pine Script v6)
+// ----------------------------------------------------------------------------
+// Strategy counterpart of trading-view/turtleBreakout.pine (same rules, same
+// inputs). Long only.
+//   Entry : stop order at the highest high of the previous N candles.
+//   Stop  : entry price - atrMult x ATR (ATR through the candle before entry),
+//           fixed for the whole trade.
+//   Exit  : stop order at the HIGHER of (fixed stop, lowest low of previous M).
+//   Day-trading mode: closes at the first bar open on/after CLOSE (16:30 ET),
+//           re-enters at market from OPEN (18:00 ET) while the trade is still
+//           valid (stop / exit band not hit), flat over the weekend.
+//
+// Differences from the indicator (strategies fill on the NEXT bar):
+//   - Orders for bar i are placed at the close of bar i-1, using levels that
+//     are already known then (previous N/M candles incl. the just-closed one).
+//   - If an entry gaps through its level the stop is measured from the ATR at
+//     the level, not the gap fill. The scheduled close fills at the next open.
+//   - Re-entry fills at the next bar's open without the indicator's
+//     "open >= exit level" check (the exit order handles that bar).
+// Sessions use the native "America/New_York" timezone. No holiday calendar.
+// ============================================================================
+strategy("Turtle Breakout Strategy", overlay = true, initial_capital = 100000,
+     default_qty_type = strategy.fixed, default_qty_value = 1, pyramiding = 0,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0)
+
+// ============================== CONFIG ======================================
+entryPeriod = input.int(20, "Entry period (candles)", minval = 2)
+exitPeriod  = input.int(10, "Exit period (candles)", minval = 2)
+atrPeriod   = input.int(20, "ATR period", minval = 2)
+atrMult     = input.float(2.0, "ATR stop multiplier", minval = 0.5, step = 0.5)
+dayTrading  = input.bool(true, "Day-trading mode (flat at close)")
+closeHour   = input.int(16, "Close hour (ET)", minval = 0, maxval = 23)
+closeMinute = input.int(30, "Close minute", minval = 0, maxval = 59)
+openHour    = input.int(18, "Open hour (ET)", minval = 0, maxval = 23)
+openMinute  = input.int(0, "Open minute", minval = 0, maxval = 59)
+showLevels  = input.bool(true, "Plot bands")
+// ============================================================================
+
+TZ = "America/New_York"
+closeMin = closeHour * 60 + closeMinute
+openMin  = openHour * 60 + openMinute
+
+// Is a bar OPENING at `t` inside the allowed trading window?
+allowedAt(int t) =>
+    nyMin = hour(t, TZ) * 60 + minute(t, TZ)
+    dow   = dayofweek(t, TZ) - 1                         // 0 = Sunday
+    not dayTrading or ((nyMin < closeMin or nyMin >= openMin) and dow != 6 and not (dow == 0 and nyMin < openMin) and not (dow == 5 and nyMin >= closeMin))
+
+// First Mon-Fri close strictly after `t`.
+deadlineFor(int t) =>
+    nyMin  = hour(t, TZ) * 60 + minute(t, TZ)
+    dowNow = dayofweek(t, TZ) - 1
+    off    = nyMin >= closeMin ? 1 : 0
+    tdow   = (dowNow + off) % 7
+    off   += tdow == 0 ? 1 : tdow == 6 ? 2 : 0
+    timestamp(TZ, year(t, TZ), month(t, TZ), dayofmonth(t, TZ) + off, closeHour, closeMinute, 0)
+
+// -------- State -------------------------------------------------------------
+var bool  validLong = false   // the Turtle signal is long (even if flat by schedule)
+var bool  schedExit = false   // last close order was the scheduled close
+var float stopLvl   = na      // fixed stop of the current signal
+var float pendAtr   = na      // ATR to use if the pending entry fills
+var int   deadline  = na
+
+entryLevel = ta.highest(high, entryPeriod)   // for the NEXT bar (includes this one)
+exitLevel  = ta.lowest(low, exitPeriod)
+atrNow     = ta.atr(atrPeriod)
+ready      = bar_index >= math.max(entryPeriod, exitPeriod) and not na(atrNow)
+
+// -------- Bookkeeping for what filled during this bar -----------------------
+posNow  = strategy.position_size
+posPrev = nz(strategy.position_size[1])
+
+if posNow > 0 and posPrev <= 0
+    if not validLong
+        stopLvl := strategy.position_avg_price - atrMult * pendAtr   // fresh breakout
+    validLong := true
+    deadline := deadlineFor(time)
+if posNow <= 0 and posPrev > 0
+    validLong := schedExit      // stop / exit band hit -> signal over
+    schedExit := false
+// Signal still "long" while flat: dies if this bar broke the stop / exit band.
+if validLong and posNow <= 0 and not na(stopLvl) and low < math.max(stopLvl, nz(exitLevel[1], stopLvl))
+    validLong := false
+
+// -------- Orders for the NEXT bar -------------------------------------------
+nextOpen    = time_close
+canTrade    = ready and allowedAt(nextOpen)
+float entryStop = na
+
+if strategy.position_size > 0
+    // scheduled close: this bar ends at/after the deadline
+    if dayTrading and not na(deadline) and time_close >= deadline
+        schedExit := true
+        strategy.cancel("Exit")
+        strategy.close_all(comment = "Scheduled close")
+    else
+        strategy.exit("Exit", "Long", stop = math.max(stopLvl, exitLevel), comment = "Stop/Exit band")
+else if canTrade
+    if validLong
+        strategy.entry("Long", strategy.long, comment = "Re-entry")      // market at next open
+        strategy.exit("Exit", "Long", stop = math.max(stopLvl, exitLevel))
+    else
+        pendAtr := atrNow
+        entryStop := entryLevel
+        strategy.entry("Long", strategy.long, stop = entryLevel, comment = "Breakout")
+        strategy.exit("Exit", "Long", stop = math.max(entryLevel - atrMult * atrNow, exitLevel))
+else
+    strategy.cancel("Long")
+    strategy.cancel("Exit")
+
+plot(showLevels and ready ? entryLevel[1] : na, "Entry band", #26A69A, 2)
+plot(showLevels and ready ? exitLevel[1] : na, "Exit band", #FF9800, 2)
+plot(strategy.position_size > 0 ? math.max(stopLvl, exitLevel[1]) : na, "Active exit", #F23645, 2)

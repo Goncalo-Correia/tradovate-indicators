@@ -1,0 +1,119 @@
+//@version=6
+// ============================================================================
+// Turtle Breakout — TradingView (Pine Script v6) port
+// ----------------------------------------------------------------------------
+// Port of indicators/turtleBreakout.js. Every lookback is counted in CANDLES.
+//
+// Long-only breakout system:
+//   Entry : a candle trades above the highest high of the previous N candles.
+//   Stop  : entry price - atrMult x ATR, fixed for the whole trade
+//           (Wilder ATR through the previous closed candle).
+//   Exit  : lowest low of the previous M candles. The trade exits at whichever
+//           of (stop, exit band) is HIGHER.
+//   Day-trading mode: flat at CLOSE (16:30 ET), re-enter from OPEN (18:00 ET)
+//           if the trade is still valid, flat over the weekend.
+//
+// This is an indicator: it draws, it does not place orders.
+// Sessions use the native "America/New_York" timezone (no hand-rolled DST).
+// Use a regular time-based chart when day-trading mode is on. No holiday calendar.
+// ============================================================================
+indicator("Turtle Breakout", overlay = true)
+
+// ============================== CONFIG ======================================
+entryPeriod = input.int(20, "Entry period (candles)", minval = 2)
+exitPeriod  = input.int(10, "Exit period (candles)", minval = 2)
+atrPeriod   = input.int(20, "ATR period", minval = 2)
+atrMult     = input.float(2.0, "ATR stop multiplier", minval = 0.5, step = 0.5)
+dayTrading  = input.bool(true, "Day-trading mode (flat at close)")
+closeHour   = input.int(16, "Close hour (ET)", minval = 0, maxval = 23)
+closeMinute = input.int(30, "Close minute", minval = 0, maxval = 59)
+openHour    = input.int(18, "Open hour (ET)", minval = 0, maxval = 23)
+openMinute  = input.int(0, "Open minute", minval = 0, maxval = 59)
+entryColor  = input.color(#26A69A, "Entry band")
+exitColor   = input.color(#FF9800, "Exit band")
+stopColor   = input.color(#F23645, "Active exit")
+buyColor    = input.color(#00E676, "Entry dot")
+sellColor   = input.color(#F23645, "Exit dot")
+// ============================================================================
+
+TZ = "America/New_York"
+closeMin = closeHour * 60 + closeMinute
+openMin  = openHour * 60 + openMinute
+
+// -------- ATR (Wilder, SMA warm-up) through the PREVIOUS candle -------------
+prevAtr = ta.atr(atrPeriod)[1]
+
+// -------- Levels from the previous N / M candles ----------------------------
+float entryLevel = bar_index >= entryPeriod ? ta.highest(high, entryPeriod)[1] : na
+float exitLevel  = bar_index >= exitPeriod  ? ta.lowest(low, exitPeriod)[1] : na
+
+// -------- State machine -----------------------------------------------------
+var bool  signalLong = false
+var bool  held       = false
+var bool  marked     = false
+var float stop       = na
+var int   deadline   = na
+
+// First Mon-Fri close strictly after the bar's open time.
+deadlineFor() =>
+    nyMin  = hour(time, TZ) * 60 + minute(time, TZ)
+    dowNow = dayofweek(time, TZ) - 1                     // 0 = Sunday
+    off    = nyMin >= closeMin ? 1 : 0
+    tdow   = (dowNow + off) % 7
+    off   += tdow == 0 ? 1 : tdow == 6 ? 2 : 0
+    timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ) + off, closeHour, closeMinute, 0)
+
+float entryMark = na
+float exitMark  = na
+
+if not na(entryLevel) and not na(exitLevel) and not na(prevAtr)
+    nyMin = hour(time, TZ) * 60 + minute(time, TZ)
+    dow   = dayofweek(time, TZ) - 1                      // 0 = Sunday
+    allowed = not dayTrading or ((nyMin < closeMin or nyMin >= openMin) and dow != 6 and not (dow == 0 and nyMin < openMin) and not (dow == 5 and nyMin >= closeMin))
+
+    wasLong   = signalLong
+    breakout  = not wasLong and high > entryLevel
+    exitEvent = false
+    float signalExit = na
+
+    if breakout
+        marked := false
+        stop := math.max(entryLevel, open) - atrMult * prevAtr
+        signalLong := true
+        exitEvent := low < stop
+    else if wasLong
+        exitEvent := low < math.max(stop, exitLevel)
+    if exitEvent
+        signalExit := wasLong ? math.min(open, math.max(stop, exitLevel)) : stop
+        signalLong := false
+
+    // Missed scheduled close (gap / weekend): bar opens at or after deadline.
+    if dayTrading and held and not na(deadline) and time >= deadline
+        held := false
+    if not held and allowed
+        reentryEvent = wasLong and open >= math.max(stop, exitLevel)
+        if breakout or reentryEvent
+            if not marked
+                entryMark := breakout ? math.max(entryLevel, open) : open
+                marked := true
+            held := true
+            deadline := deadlineFor()
+    shadeHeld = held
+
+    if held
+        if exitEvent
+            held := false
+        else if dayTrading and not na(deadline) and time_close >= deadline
+            held := false   // scheduled close at the end of this candle
+
+    if exitEvent
+        exitMark := shadeHeld ? signalExit : math.max(stop, exitLevel)
+        marked := false
+
+float activeStop = signalLong ? math.max(stop, na(exitLevel) ? stop : exitLevel) : na
+
+plot(entryLevel, "Entry band", entryColor, 2)
+plot(exitLevel, "Exit band", exitColor, 2)
+plot(activeStop, "Active exit", stopColor, 2)
+plot(entryMark, "Entry", buyColor, 5, plot.style_circles)
+plot(exitMark, "Exit", sellColor, 5, plot.style_circles)
