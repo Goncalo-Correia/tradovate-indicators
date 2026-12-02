@@ -474,9 +474,14 @@ class RangeReversalStrategy {
             result.ema = s.ema;
         }
         if (p.showTrades) {
+            // Entry / target: one plot per trade, alternating by trade id, so a
+            // trade that follows straight on from another (reversal, or an exit
+            // and a new fill on consecutive bars) is not joined to it by a
+            // sloped segment from the old level to the new one.
             if (plotDir !== 0) {
-                result.tradeEntry = plotEntry;
-                result.tradeTarget = plotTarget;
+                const alt = plotId % 2 === 0;
+                result[alt ? "tradeEntryB" : "tradeEntry"] = plotEntry;
+                result[alt ? "tradeTargetB" : "tradeTarget"] = plotTarget;
             }
 
             // Stop loss: level in force during this bar, in the plot of its
@@ -622,7 +627,9 @@ const plotter = hasLine ? [
     predef.plotters.singleline("lower"),
     predef.plotters.singleline("ema"),
     predef.plotters.singleline("tradeEntry"),
+    predef.plotters.singleline("tradeEntryB"),
     predef.plotters.singleline("tradeTarget"),
+    predef.plotters.singleline("tradeTargetB"),
     predef.plotters.singleline("stopA"),
     predef.plotters.singleline("stopB"),
     predef.plotters.dots("buyDot"),
@@ -669,7 +676,9 @@ const exported = {
         lower: { title: "Lowest low" },
         ema: { title: "EMA" },
         tradeEntry: { title: "Entry" },
+        tradeEntryB: { title: "Entry (alt)" },
         tradeTarget: { title: "Take profit" },
+        tradeTargetB: { title: "Take profit (alt)" },
         stopA: { title: "Stop loss" },
         stopB: { title: "Stop loss (alt)" },
         buyDot: { title: "Buy signal" },
@@ -681,7 +690,9 @@ const exported = {
             lower: lineStyle("#ffffff", 1),
             ema: lineStyle("#f97316", 2),
             tradeEntry: lineStyle(ENTRY_LINE_COLOR, 1),
+            tradeEntryB: lineStyle(ENTRY_LINE_COLOR, 1),
             tradeTarget: lineStyle(TARGET_LINE_COLOR, 2),
+            tradeTargetB: lineStyle(TARGET_LINE_COLOR, 2),
             stopA: lineStyle(STOP_LINE_COLOR, 2),
             stopB: lineStyle(STOP_LINE_COLOR, 2),
             buyDot: lineStyle(LONG_COLOR, 5),
@@ -692,7 +703,9 @@ const exported = {
             lower: lineStyle("#374151", 1),
             ema: lineStyle("#ea580c", 2),
             tradeEntry: lineStyle("#6b7280", 1),
+            tradeEntryB: lineStyle("#6b7280", 1),
             tradeTarget: lineStyle("#1d4ed8", 2),
+            tradeTargetB: lineStyle("#1d4ed8", 2),
             stopA: lineStyle("#ca8a04", 2),
             stopB: lineStyle("#ca8a04", 2),
             buyDot: lineStyle("#16a34a", 5),
