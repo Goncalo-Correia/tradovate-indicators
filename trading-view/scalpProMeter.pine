@@ -2,7 +2,7 @@
 // ============================================================================
 // MMC Scalp-Pro Meter (PSR) — TradingView (Pine Script v6) port
 // ----------------------------------------------------------------------------
-// Port of indicators/mmcScalpProMeter.js (itself a port of the ThinkorSwim
+// Port of indicators/scalpProMeter.js (itself a port of the ThinkorSwim
 // "Scalp Pro Meter PSR" by the Million-Dollar-Margin Club).
 //
 // Renders in its own pane and shows, for each candle:

@@ -1,0 +1,214 @@
+//@version=6
+// ============================================================================
+// Turtle Breakout Strategy — TradingView (Pine Script v6)
+// ----------------------------------------------------------------------------
+// TradingView counterpart of indicators/strategy/turtleBreakout.js (itself a
+// port of "Turtle Breakout - Revelio" with every lookback counted in CANDLES of
+// the chart instead of trading days). This version is a strategy(), so
+// TradingView runs a real backtest of the same system.
+//
+// Long-only breakout system:
+//   Entry : a candle trades above the highest high of the previous N candles.
+//           Fill = max(entry band, open)  -> buy-stop order at the band.
+//   Stop  : fill - atrMult x ATR, fixed for the whole trade (Wilder ATR over
+//           `atrPeriod` candles, through the previous closed candle).
+//   Exit  : lowest low of the previous M candles. The trade exits at whichever
+//           of (stop, exit band) is HIGHER. Fill = min(open, level) -> sell-stop
+//           order at the level, re-sent every bar. On the breakout candle only
+//           the ATR stop is live (as in the JS).
+//   Day-trading mode: flat at CLOSE (16:30 ET, at the close of the candle that
+//           ends at/after it), re-enter from OPEN (18:00 ET) at the open if the
+//           trade is still valid (open >= max(stop, exit band)), flat over the
+//           weekend (Fri close -> Sun open).
+//
+// How it is built: the JS state machine is replayed bar by bar on closed bars
+// (bands, marks and the red "Active exit" line match the JS exactly); orders for
+// the NEXT bar are then placed from that state:
+//   flat, no signal       -> buy stop at the entry band, exit loss = atrMult x ATR
+//   flat, signal still on -> buy stop at max(stop, exit band) (= buy at the open
+//                            when the open is at/above it), sell stop same level
+//   in a trade            -> sell stop at max(stop, exit band)
+//   JS says flat but the strategy is still long -> close at this candle's close
+//                            (scheduled close, or a fill-order mismatch).
+//
+// Differences forced by Pine's broker emulator:
+//   - Stop orders fill on a touch (high >= band / low <= level); the JS needs a
+//     strict break (> / <). Only matters when price ties the level exactly.
+//   - Entry and stop on the same candle follow TradingView's intrabar path
+//     (O-H-L-C or O-L-H-C). If the low prints before the breakout, Pine stays
+//     long where the JS exits; the position is then closed at that candle's close.
+//   - Re-entry: if the open is BELOW max(stop, exit band) but the candle rallies
+//     back to it, the buy stop fills there and is stopped at the same level (a
+//     near-zero round trip); the JS simply does not re-enter.
+//   - Whether the next candle is inside the trading window is predicted: the
+//     candle after the session's last bar (session.islastbar) is assumed to open
+//     at 18:00 ET (CME Globex reopen, Sunday after a Friday). Use an ETH chart.
+//   - If the JS enters but the order did not fill (prediction or tie), the
+//     strategy stays flat until the next signal.
+//   - Bar timing uses time / time_close; tick/range charts are not supported in
+//     day-trading mode. No holiday calendar.
+//
+// Fixed 1-contract sizing. No commission/slippage by default.
+// ============================================================================
+strategy("Turtle Breakout Strategy", shorttitle = "Turtle Strat", overlay = true,
+     initial_capital = 100000, default_qty_type = strategy.fixed, default_qty_value = 1,
+     pyramiding = 0, margin_long = 0, margin_short = 0, commission_type = strategy.commission.cash_per_contract, commission_value = 0)
+
+// ============================== CONFIG ======================================
+entryPeriod = input.int(20, "Entry period (candles)", minval = 2, maxval = 400)
+exitPeriod  = input.int(10, "Exit period (candles)", minval = 2, maxval = 400)
+atrPeriod   = input.int(20, "ATR period (candles)", minval = 2)
+atrMult     = input.float(2.0, "ATR multiplier (stop)", minval = 0.5, maxval = 20, step = 0.5)
+dayTrading  = input.bool(true, "Day-trading mode (flat at close, re-enter at open, flat weekends)")
+closeHour   = input.int(16, "Close hour (ET)", minval = 0, maxval = 23)
+closeMinute = input.int(30, "Close minute", minval = 0, maxval = 59)
+openHour    = input.int(18, "Open hour (ET)", minval = 0, maxval = 23)
+openMinute  = input.int(0, "Open minute", minval = 0, maxval = 59)
+
+ENTRY_COLOR     = #26A69A
+EXIT_COLOR      = #FF9800
+STOP_COLOR      = #F23645
+MARK_BUY_COLOR  = #00E676
+MARK_SELL_COLOR = #F23645
+BAND_WIDTH      = 2
+
+// Globex reopen used to predict the candle after the session's last bar.
+REOPEN_HOUR   = 18
+REOPEN_MINUTE = 0
+// ============================================================================
+
+TZ     = "America/New_York"
+DAY_MS = 86400000
+closeMin = closeHour * 60 + closeMinute
+openMin  = openHour * 60 + openMinute
+
+// Smallest positive gap between bar timestamps (fallback when time_close is na).
+var int barMs = na
+gap = time - time[1]
+if not na(gap) and gap > 0 and (na(barMs) or gap < barMs)
+    barMs := gap
+
+// Day-trading window: not in [close, open), not Saturday, not Sunday before
+// the open, not Friday after the close.
+allowedAt(int t) =>
+    int m  = hour(t, TZ) * 60 + minute(t, TZ)
+    int dw = dayofweek(t, TZ)
+    not dayTrading or ((m < closeMin or m >= openMin) and dw != dayofweek.saturday and not (dw == dayofweek.sunday and m < openMin) and not (dw == dayofweek.friday and m >= closeMin))
+
+// First weekday close (closeHour:closeMinute ET) strictly after `t`.
+// Day stepping is anchored at noon so DST shifts never change the date.
+deadlineFor(int t) =>
+    int m = hour(t, TZ) * 60 + minute(t, TZ)
+    int d = timestamp(TZ, year(t, TZ), month(t, TZ), dayofmonth(t, TZ), 12, 0) + (m >= closeMin ? DAY_MS : 0)
+    while dayofweek(d, TZ) == dayofweek.saturday or dayofweek(d, TZ) == dayofweek.sunday
+        d += DAY_MS
+    timestamp(TZ, year(d, TZ), month(d, TZ), dayofmonth(d, TZ), closeHour, closeMinute)
+
+// Expected open time of the next candle.
+nextBarTime() =>
+    int nb = na(time_close) ? time + nz(barMs, 60000) : time_close
+    if dayTrading and session.islastbar
+        int d = timestamp(TZ, year(nb, TZ), month(nb, TZ), dayofmonth(nb, TZ), 12, 0)
+        while dayofweek(d, TZ) == dayofweek.friday or dayofweek(d, TZ) == dayofweek.saturday
+            d += DAY_MS
+        nb := math.max(nb, timestamp(TZ, year(d, TZ), month(d, TZ), dayofmonth(d, TZ), REOPEN_HOUR, REOPEN_MINUTE))
+    nb
+
+// -------- Levels (previous N / M candles, excluding the current one) --------
+hiN = ta.highest(high, entryPeriod)
+loM = ta.lowest(low, exitPeriod)
+atr = ta.atr(atrPeriod)          // Wilder RMA, SMA-seeded, first TR = high - low
+
+entryLevel = hiN[1]
+exitLevel  = loM[1]
+prevAtr    = atr[1]
+ready = not na(entryLevel) and not na(exitLevel) and not na(prevAtr)
+
+// -------- Replay of the JS state machine (closed bars) -----------------------
+var bool  sigLong  = false
+var bool  held     = false
+var float tStop    = na
+var int   deadline = na
+var bool  marked   = false
+
+float entryMark = na
+float exitMark  = na
+bool  exitEvent = false
+
+if ready
+    int barEnd = na(time_close) ? time + nz(barMs, 0) : time_close
+    bool allowed = allowedAt(time)
+    bool wasLong = sigLong
+    bool breakout = not wasLong and high > entryLevel
+    float signalExit = na
+
+    if breakout
+        marked  := false
+        tStop   := math.max(entryLevel, open) - atrMult * prevAtr
+        sigLong := true
+        exitEvent := low < tStop
+    else if wasLong
+        exitEvent := low < math.max(tStop, exitLevel)
+    if exitEvent
+        signalExit := wasLong ? math.min(open, math.max(tStop, exitLevel)) : tStop
+        sigLong := false
+
+    // Missed scheduled close (gap / weekend): bar opens at or after the deadline.
+    if dayTrading and held and not na(deadline) and time >= deadline
+        held := false
+
+    if not held and allowed
+        bool reentry = wasLong and open >= math.max(tStop, exitLevel)
+        if breakout or reentry
+            if not marked
+                entryMark := breakout ? math.max(entryLevel, open) : open
+                marked := true
+            held := true
+            deadline := deadlineFor(time)
+    bool shadeHeld = held
+
+    if held
+        if exitEvent
+            held := false
+        else if dayTrading and not na(deadline) and barEnd >= deadline
+            held := false      // scheduled close at the end of this candle
+
+    if exitEvent
+        exitMark := shadeHeld ? signalExit : math.max(tStop, exitLevel)
+        marked := false
+
+activeStop = sigLong ? math.max(tStop, na(exitLevel) ? tStop : exitLevel) : na
+
+// -------- Orders ---------------------------------------------------------------
+// JS is flat but the strategy is still long -> flatten at this candle's close.
+if strategy.position_size > 0 and not held
+    strategy.close("Long", comment = exitEvent ? "Exit" : "Session close", immediately = true)
+
+nextReady   = not na(hiN) and not na(loM) and not na(atr)
+nextAllowed = allowedAt(nextBarTime())
+
+if held
+    // In a trade: no pending entry; exit at max(fixed stop, next exit band).
+    strategy.cancel("Long")
+    strategy.exit("Long exit", "Long", stop = math.max(tStop, loM), comment = "Exit")
+else if nextReady and nextAllowed and not sigLong
+    // Fresh breakout above the next candle's entry band; the ATR stop is
+    // measured from the actual fill (max(band, open)).
+    strategy.entry("Long", strategy.long, stop = hiN, comment = "Breakout")
+    strategy.exit("Long exit", "Long", loss = atrMult * atr / syminfo.mintick, comment = "Stop")
+else if nextReady and nextAllowed and sigLong
+    // Signal still long while flat (after a scheduled close): re-enter at the
+    // open if it is at/above max(stop, exit band).
+    reLevel = math.max(tStop, loM)
+    strategy.entry("Long", strategy.long, stop = reLevel, comment = "Re-entry")
+    strategy.exit("Long exit", "Long", stop = reLevel, comment = "Exit")
+else
+    strategy.cancel("Long")
+
+// -------- Plots ----------------------------------------------------------------
+plot(entryLevel, "Entry band", ENTRY_COLOR, BAND_WIDTH)
+plot(exitLevel, "Exit band", EXIT_COLOR, BAND_WIDTH)
+plot(activeStop, "Active exit", STOP_COLOR, BAND_WIDTH, plot.style_linebr)
+plot(entryMark, "Entry", MARK_BUY_COLOR, 5, plot.style_circles)
+plot(exitMark, "Exit", MARK_SELL_COLOR, 5, plot.style_circles)
+plot(atr, "ATR", color.yellow, display = display.data_window)

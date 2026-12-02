@@ -1,0 +1,199 @@
+//@version=6
+// ============================================================================
+// Session Range Levels — TradingView (Pine Script v6) port
+// ----------------------------------------------------------------------------
+// Port of indicators/sessionRangeLevels.js.
+//
+// Draws eight horizontal levels marking the high and low of each major trading
+// session, each with a short text label at the right edge:
+//
+//   ASH / ASL  Asia session high / low          18:00 -> 03:00 ET
+//   LOH / LOL  London session high / low        03:00 -> 09:30 ET
+//   PMH / PML  Pre-market high / low            04:00 -> 09:30 ET
+//   PDH / PDL  PREVIOUS US session high / low   09:30 -> 16:00 ET (prior day)
+//
+// Pre-market deliberately overlaps London: they are two independently tracked
+// ranges, not a partition of the night.
+//
+// Each level updates live while its window is open and freezes when the window
+// closes. The "trading day" rolls at 18:00 ET (the futures open), so Asia ->
+// London -> pre-market -> US all fall inside one trading day. When the day
+// rolls, the US session that just closed becomes PDH/PDL.
+//
+// Differences forced by Pine:
+//   * ET uses the native "America/New_York" timezone (no hand-rolled DST).
+//   * Plots cannot be dashed. Highs are solid plot.style_linebr lines; lows are
+//     plot.style_linebr lines switched to na on a repeating bar pattern, which
+//     draws real dashes (dash/gap length set by "Low dash length").
+//   * Label offsets are in BARS, not pixels; labels are recreated on the last
+//     bar only so they never pile up.
+//   * Light/dark colour variant is picked from chart.bg_color.
+//
+// LIMITATIONS (same as Tradovate)
+//   * The chart must include ELECTRONIC trading hours, or the Asia / London /
+//     pre-market lines never appear.
+//   * On bars longer than "Max bar size" nothing is drawn. Use 1h or faster.
+//   * PDH/PDL are undefined until one full US session has been seen.
+// ============================================================================
+indicator("Session Range Levels", shorttitle = "Sess Levels", overlay = true, max_labels_count = 50)
+
+// ============================== CONFIG ======================================
+showAsia       = input.bool(true, "Show Asia (ASH / ASL)")
+showLondon     = input.bool(true, "Show London (LOH / LOL)")
+showPremarket  = input.bool(true, "Show Pre-market (PMH / PML)")
+showPrevUs     = input.bool(true, "Show Prev US Session (PDH / PDL)")
+drawOnlyInRth  = input.bool(false, "Draw only in RTH (09:30–16:00 ET)")
+maxBarMinutes  = input.int(60, "Max bar size (minutes)", minval = 1, tooltip = "Draw nothing on bars longer than this.")
+showLabels     = input.bool(true, "Show labels")
+labelShowPrice = input.bool(false, "Show price in labels", tooltip = "\"PMH\" vs \"PMH 5812.25\"")
+labelOffset    = input.int(1, "Label offset (bars)", minval = 0)
+labelStagger   = input.bool(true, "Stagger labels into columns", tooltip = "One column per session, so overlapping levels (PMH/LOH) stay readable.")
+labelColumn    = input.int(5, "Label column spacing (bars)", minval = 0)
+lineWidth      = input.int(1, "Line width", minval = 1, maxval = 4)
+dashBars       = input.int(2, "Low dash length (bars)", minval = 1)
+
+TZ = "America/New_York"
+
+// Session windows in ET minutes from midnight; start > end spans midnight.
+ASIA_START   = 18 * 60
+ASIA_END     = 3 * 60
+LONDON_START = 3 * 60
+LONDON_END   = 9 * 60 + 30
+PM_START     = 4 * 60
+PM_END       = 9 * 60 + 30
+US_START     = 9 * 60 + 30
+US_END       = 16 * 60
+
+TRADE_DAY_ROLL_MIN = 18 * 60
+RTH_OPEN_MIN       = 9 * 60 + 30
+RTH_CLOSE_MIN      = 16 * 60
+
+// Dark / light colours and label columns (right-most = Asia).
+ASIA_DARK   = #a855f7
+ASIA_LIGHT  = #7e22ce
+LONDON_DARK = #3b82f6
+LONDON_LIGHT = #1d4ed8
+PM_DARK     = #f59e0b
+PM_LIGHT    = #b45309
+US_DARK     = #9ca3af
+US_LIGHT    = #4b5563
+
+ASIA_COL   = 3
+LONDON_COL = 2
+PM_COL     = 1
+US_COL     = 0
+// ============================================================================
+
+inWindow(int m, int s, int e) =>
+    s <= e ? (m >= s and m < e) : (m >= s or m < e)
+
+// -------- Bar size: smallest gap seen between consecutive bars --------------
+var int   prevTs     = na
+var float barMinutes = na
+if not na(prevTs)
+    gap = (time - prevTs) / 60000.0
+    if gap > 0 and (na(barMinutes) or gap < barMinutes)
+        barMinutes := gap
+prevTs := time
+tooCoarse = not na(barMinutes) and barMinutes > maxBarMinutes
+
+// -------- ET clock and trading-day key ---------------------------------------
+etMin   = hour(time, TZ) * 60 + minute(time, TZ)
+rolledT = time + (24 * 60 - TRADE_DAY_ROLL_MIN) * 60000
+dayKey  = year(rolledT, TZ) * 10000 + month(rolledT, TZ) * 100 + dayofmonth(rolledT, TZ)
+
+// -------- Session state ------------------------------------------------------
+var float asiaHi   = na
+var float asiaLo   = na
+var float londonHi = na
+var float londonLo = na
+var float pmHi     = na
+var float pmLo     = na
+var float usHi     = na
+var float usLo     = na
+var float prevUsHi = na
+var float prevUsLo = na
+var int   curDayKey = na
+
+if not tooCoarse
+    if na(curDayKey)
+        curDayKey := dayKey
+    else if dayKey != curDayKey
+        if not na(usHi)
+            prevUsHi := usHi
+            prevUsLo := usLo
+        asiaHi   := na
+        asiaLo   := na
+        londonHi := na
+        londonLo := na
+        pmHi     := na
+        pmLo     := na
+        usHi     := na
+        usLo     := na
+        curDayKey := dayKey
+
+    if inWindow(etMin, ASIA_START, ASIA_END)
+        asiaHi := na(asiaHi) or high > asiaHi ? high : asiaHi
+        asiaLo := na(asiaLo) or low < asiaLo ? low : asiaLo
+    if inWindow(etMin, LONDON_START, LONDON_END)
+        londonHi := na(londonHi) or high > londonHi ? high : londonHi
+        londonLo := na(londonLo) or low < londonLo ? low : londonLo
+    if inWindow(etMin, PM_START, PM_END)
+        pmHi := na(pmHi) or high > pmHi ? high : pmHi
+        pmLo := na(pmLo) or low < pmLo ? low : pmLo
+    if inWindow(etMin, US_START, US_END)
+        usHi := na(usHi) or high > usHi ? high : usHi
+        usLo := na(usLo) or low < usLo ? low : usLo
+
+// -------- Drawing ------------------------------------------------------------
+drawOk = not tooCoarse and (not drawOnlyInRth or inWindow(etMin, RTH_OPEN_MIN, RTH_CLOSE_MIN))
+// Lows: on for dashBars+1 bars (= dashBars bar-widths of line), then off.
+dashOn = bar_index % (2 * dashBars + 1) <= dashBars
+
+hiVal(bool show, float v) =>
+    drawOk and show ? v : na
+loVal(bool show, float v) =>
+    drawOk and show and dashOn ? v : na
+
+bg      = chart.bg_color
+isLight = (color.r(bg) + color.g(bg) + color.b(bg)) / 3 > 127
+asiaC   = isLight ? ASIA_LIGHT : ASIA_DARK
+londonC = isLight ? LONDON_LIGHT : LONDON_DARK
+pmC     = isLight ? PM_LIGHT : PM_DARK
+usC     = isLight ? US_LIGHT : US_DARK
+
+plot(hiVal(showAsia, asiaHi),          "Asia High",            color = asiaC,   linewidth = lineWidth, style = plot.style_linebr)
+plot(loVal(showAsia, asiaLo),          "Asia Low",             color = asiaC,   linewidth = lineWidth, style = plot.style_linebr)
+plot(hiVal(showLondon, londonHi),      "London High",          color = londonC, linewidth = lineWidth, style = plot.style_linebr)
+plot(loVal(showLondon, londonLo),      "London Low",           color = londonC, linewidth = lineWidth, style = plot.style_linebr)
+plot(hiVal(showPremarket, pmHi),       "Pre-market High",      color = pmC,     linewidth = lineWidth, style = plot.style_linebr)
+plot(loVal(showPremarket, pmLo),       "Pre-market Low",       color = pmC,     linewidth = lineWidth, style = plot.style_linebr)
+plot(hiVal(showPrevUs, prevUsHi),      "Prev US Session High", color = usC,     linewidth = lineWidth, style = plot.style_linebr)
+plot(loVal(showPrevUs, prevUsLo),      "Prev US Session Low",  color = usC,     linewidth = lineWidth, style = plot.style_linebr)
+
+// -------- Labels (recreated on the last bar only) ---------------------------
+var array<label> lbls = array.new<label>()
+
+addLabel(float price, string txt, int column, color col) =>
+    if not na(price)
+        x = bar_index + labelOffset + (labelStagger ? column * labelColumn : 0)
+        t = labelShowPrice ? txt + " " + str.tostring(price, format.mintick) : txt
+        array.push(lbls, label.new(x, price, t, style = label.style_label_left, color = color(na), textcolor = col, size = size.small, text_formatting = text.format_bold))
+
+if barstate.islast
+    for lb in lbls
+        label.delete(lb)
+    array.clear(lbls)
+    if showLabels and drawOk
+        if showAsia
+            addLabel(asiaHi, "ASH", ASIA_COL, ASIA_DARK)
+            addLabel(asiaLo, "ASL", ASIA_COL, ASIA_DARK)
+        if showLondon
+            addLabel(londonHi, "LOH", LONDON_COL, LONDON_DARK)
+            addLabel(londonLo, "LOL", LONDON_COL, LONDON_DARK)
+        if showPremarket
+            addLabel(pmHi, "PMH", PM_COL, PM_DARK)
+            addLabel(pmLo, "PML", PM_COL, PM_DARK)
+        if showPrevUs
+            addLabel(prevUsHi, "PDH", US_COL, US_DARK)
+            addLabel(prevUsLo, "PDL", US_COL, US_DARK)

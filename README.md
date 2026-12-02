@@ -6,18 +6,27 @@ All of them are tagged `tags: ["Custom Indicators"]`, so once pasted into the Co
 Explorer they appear together under a single **Custom Indicators** group in Tradovate's
 indicator dropdown rather than being scattered among the built-in categories.
 
-| File | Shows in Tradovate as |
-|---|---|
-| [`indicators/scalpProMeter.js`](indicators/scalpProMeter.js) | Scalp-Pro Meter (PSR) |
-| [`indicators/marketMagnet.js`](indicators/marketMagnet.js) | MMC Market Magnet (PSR) |
-| [`indicators/atrLevels.js`](indicators/atrLevels.js) | ATR Levels |
-| [`indicators/sessionRangeLevels.js`](indicators/sessionRangeLevels.js) | Session Range Levels |
-| [`indicators/sessionCountdown.js`](indicators/sessionCountdown.js) | Session Countdown (Asia / London / NY) |
-| [`indicators/bigTrades.js`](indicators/bigTrades.js) | Big Trades (bubbles) + Tape Speed |
+| Tradovate file | Shows in Tradovate as | TradingView port |
+|---|---|---|
+| [`indicators/scalpProMeter.js`](indicators/scalpProMeter.js) | Scalp-Pro Meter (PSR) | [`trading-view/scalpProMeter.pine`](trading-view/scalpProMeter.pine) |
+| [`indicators/marketMagnet.js`](indicators/marketMagnet.js) | MMC Market Magnet (PSR) | [`trading-view/marketMagnet.pine`](trading-view/marketMagnet.pine) |
+| [`indicators/atrLevels.js`](indicators/atrLevels.js) | ATR Levels | [`trading-view/atrLevels.pine`](trading-view/atrLevels.pine) |
+| [`indicators/sessionRangeLevels.js`](indicators/sessionRangeLevels.js) | Session Range Levels | [`trading-view/sessionRangeLevels.pine`](trading-view/sessionRangeLevels.pine) |
+| [`indicators/sessionCountdown.js`](indicators/sessionCountdown.js) | Session Countdown (Asia / London / NY) | [`trading-view/sessionCountdown.pine`](trading-view/sessionCountdown.pine) |
+| [`indicators/bigTrades.js`](indicators/bigTrades.js) | Big Trades (bubbles) + Tape Speed | [`trading-view/bigTrades.pine`](trading-view/bigTrades.pine) (approximation) |
+| [`indicators/strategy/rangeReversalStrategy.js`](indicators/strategy/rangeReversalStrategy.js) | 20-Range Reversal Strategy | [`trading-view/strategy/rangeReversalStrategy.pine`](trading-view/strategy/rangeReversalStrategy.pine) |
+| [`indicators/strategy/turtleBreakout.js`](indicators/strategy/turtleBreakout.js) | Turtle Breakout (N-candle high entry, M-candle low exit, ATR stop) | [`trading-view/strategy/turtleBreakout.pine`](trading-view/strategy/turtleBreakout.pine) |
+
+Trading systems live in a `strategy/` subfolder on both sides. In Tradovate they are
+indicators that **simulate** the trades (the custom-indicator API cannot place orders);
+in TradingView they are real Pine `strategy()` scripts with TradingView's backtest
+report. Every Tradovate indicator has a TradingView port; paste a `.pine` file into
+TradingView's Pine Editor to use it.
 
 ## Scalp-Pro Meter (PSR)
 
-[`indicators/scalpProMeter.js`](indicators/scalpProMeter.js)
+[`indicators/scalpProMeter.js`](indicators/scalpProMeter.js) ·
+TradingView: [`trading-view/scalpProMeter.pine`](trading-view/scalpProMeter.pine)
 
 A faithful port of the **"Scalp Pro Meter PSR"** ThinkorSwim indicator by the
 *Million-Dollar-Margin Club* (MMC) — the tool used in the "Professor's Live" morning
@@ -248,7 +257,8 @@ and `SHOW_PROFILE` / `PROFILE_COLOR` / `PROFILE_MIN_FRAC` / `PROFILE_MAX_WIDTH_P
 
 ## Session Range Levels
 
-[`indicators/sessionRangeLevels.js`](indicators/sessionRangeLevels.js)
+[`indicators/sessionRangeLevels.js`](indicators/sessionRangeLevels.js) ·
+TradingView: [`trading-view/sessionRangeLevels.pine`](trading-view/sessionRangeLevels.pine)
 
 Eight horizontal levels marking the high and low of each major trading session, each
 with a short label at the right edge so the lines can be told apart at a glance.
@@ -375,7 +385,8 @@ Tokyo or London local time via its `tz` field (e.g. the forex Asia session:
 
 ## Big Trades + Tape Speed
 
-[`indicators/bigTrades.js`](indicators/bigTrades.js) · Tradovate only (no TradingView port yet)
+[`indicators/bigTrades.js`](indicators/bigTrades.js) ·
+TradingView: [`trading-view/bigTrades.pine`](trading-view/bigTrades.pine) (an approximation — see its header)
 
 Bubbles where large aggressive volume traded, plus a "FAST" flag when the tape speeds up.
 
@@ -442,3 +453,132 @@ Colours, circle radii and how many bars back are drawn (`LOOKBACK_BARS`, 2000) a
    [`indicators/bigTrades.js`](indicators/bigTrades.js).
 3. Save, then add **"Big Trades (bubbles) + Tape Speed"** to a chart, ideally a
    **1-tick** chart. It overlays on the price pane and is listed under **Custom Indicators**.
+
+## 20-Range Reversal Strategy
+
+[`indicators/strategy/rangeReversalStrategy.js`](indicators/strategy/rangeReversalStrategy.js) ·
+TradingView: [`trading-view/strategy/rangeReversalStrategy.pine`](trading-view/strategy/rangeReversalStrategy.pine)
+
+A failed-breakout reversal system. Tradovate indicators cannot place orders, so this
+one **simulates** the strategy bar by bar and draws what it would have done.
+
+### Rules
+
+- **Long:** candle A closes below the EMA, trades below the lowest low of the previous
+  N candles and closes red; the next candle B closes green back above that line.
+  Entry at the open after B. **Short** is the mirror image.
+- **Stop:** a fixed `$` amount (default $200) measured from candle B's close, so a gap
+  at the next open changes the real risk; set `slUsd` to 0 to use candle B's low/high
+  (or the broken range line) instead.
+- **Target:** `$` amount from the fill. **Break-even:** once a closed bar reaches the
+  trigger profit, the stop moves to entry ± offset and only ever tightens.
+- **Filters:** entry window (default 10:00–16:00 ET, trade closed at the next open after
+  it ends), ATR below a maximum, long/short toggles, daily loss limit (on by default, $300; day
+  rolls at 18:00 ET).
+- Opposite signals reverse the position; a same-side signal while already in that
+  position is ignored.
+
+### What it shows
+
+- Range lines (white) and EMA (orange).
+- Green ▲ / red ▼ markers on candle B for trades taken; grey markers for signals the
+  filters blocked (`SHOW_BLOCKED_SIGNALS`).
+- While a trade is open: entry (dashed grey), stop loss (**yellow**, steps at break-even)
+  and take profit (**blue**) lines. The TradingView strategy draws the same yellow / blue
+  lines from the bar the entry fills until the bar the trade exits.
+- Exit labels: `TP`, `SL`, `BE`, `EOW` (window end), `REV` (reversed), `DAY` (loss
+  limit), with the trade's P&L.
+- HUD (top-left): position, open P&L, trade count / win % / net, and the ATR filter
+  state.
+
+### Parameters
+
+| Param | Default | Meaning |
+|---|---|---|
+| `rangeLen` / `emaLen` | 20 / 20 | Range lookback (candles) and EMA period |
+| `pointValue` | 20 | $ per point per contract — **set for your contract** (NQ 20, MNQ 2, ES 50, MES 5) |
+| `contracts` | 1 | Contracts per trade (all `$` amounts are per trade) |
+| `tpUsd` | 500 | Take profit |
+| `slUsd` | 200 | Fixed stop in $ from candle B's close; 0 = structural stop (`stopAtCandle`) |
+| `stopAtCandle` | on | Stop at candle B's low/high; off = the broken range line |
+| `beTrigger` / `beOffset` | 200 / 10 | Break-even trigger and offset |
+| `useAtrFilter` / `atrLen` / `maxAtr` | on / 14 / 30 | Enter only while ATR < max (price points) |
+| `useWindow` / `windowStart` / `windowEnd` | on / 1000 / 1600 | Entry window, ET, as HHMM |
+| `closeAtEnd` | on | Close the trade when the window ends |
+| `useDayLimit` / `maxDayLoss` | on / 300 | Daily loss limit |
+| `allowLong` / `allowShort` | on / on | Direction toggles |
+| `showRange` / `showTrades` | on / on | Draw range + EMA / trade lines and exit labels |
+
+### Notes / limitations
+
+- **Simulation, not execution.** Fills follow TradingView's broker-emulator rules:
+  market entries at the next open, stops/targets crossed at the open fill at the open,
+  and when a bar touches both, the side nearer the open is assumed hit first. No
+  commission or slippage; prices are not rounded to the tick.
+- Signals on the **live candle** can appear and disappear until it closes.
+- The plotted range lines include the current candle (as in the Pine original), while
+  the signal uses the previous N candles, so candle A appears to touch the line rather
+  than break it.
+- State is kept per `map()` index, so repeated updates of the live candle never
+  double-count.
+
+### Install
+
+1. In Tradovate, open **Chart → Indicators → the code editor (Code Explorer)**.
+2. Create a new indicator and paste the contents of
+   [`indicators/strategy/rangeReversalStrategy.js`](indicators/strategy/rangeReversalStrategy.js).
+3. Save, then add **"20-Range Reversal Strategy"** to an intraday chart (it overlays on
+   the price pane) and set `pointValue` for the contract.
+
+## Turtle Breakout
+
+[`indicators/strategy/turtleBreakout.js`](indicators/strategy/turtleBreakout.js) ·
+TradingView: [`trading-view/strategy/turtleBreakout.pine`](trading-view/strategy/turtleBreakout.pine)
+
+A port of the "Turtle Breakout - Revelio" Pine script, with every lookback counted in
+**candles of the chart** instead of trading days. Long-only; the Tradovate version draws
+the system, the TradingView version is a `strategy()` that backtests it.
+
+### Rules
+
+- **Entry:** a candle trades above the highest high of the previous `entryPeriod`
+  candles.
+- **Stop:** entry price − `atrMult` × ATR (Wilder, through the previous closed candle),
+  fixed for the whole trade.
+- **Exit:** the lowest low of the previous `exitPeriod` candles; the trade exits at
+  whichever of stop / exit band is higher.
+- **Day-trading mode:** flat at the close (16:30 ET), re-enter from the open (18:00 ET)
+  if the trade is still valid, flat over the weekend.
+
+### What it shows
+
+Entry band (teal), exit band (orange), the active exit level (red, only while long), and
+entry / exit dots.
+
+### Parameters
+
+| Param | Default | Meaning |
+|---|---|---|
+| `entryPeriod` / `exitPeriod` | 20 / 10 | Entry and exit lookbacks (candles) |
+| `atrPeriod` / `atrMult` | 20 / 2 | ATR stop |
+| `dayTrading` | on | Flat at close, re-enter at open, flat weekends |
+| `closeHour` / `closeMinute` | 16 / 30 | Daily close (ET) |
+| `openHour` / `openMinute` | 18 / 0 | Daily open (ET) |
+
+### Notes / limitations
+
+- With day-trading mode on, use a regular 1/5/15/30-minute chart that includes
+  electronic trading hours; tick/range charts are not supported in that mode.
+- Bar timestamps are assumed to be candle **open** times (`TIMESTAMP_IS_OPEN`).
+- The TradingView strategy fills through TradingView's broker emulator: stop orders fill
+  on a touch (the Tradovate simulation needs a strict break), and a few same-candle
+  orderings can differ — see the `.pine` header.
+- No holiday calendar.
+
+### Install
+
+1. In Tradovate, open **Chart → Indicators → the code editor (Code Explorer)**.
+2. Create a new indicator and paste the contents of
+   [`indicators/strategy/turtleBreakout.js`](indicators/strategy/turtleBreakout.js).
+3. Save, then add **"Turtle Breakout (N-candle high entry, M-candle low exit, ATR stop)"**
+   to an intraday chart (it overlays on the price pane).

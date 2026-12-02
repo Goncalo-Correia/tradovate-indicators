@@ -1,0 +1,160 @@
+//@version=6
+// ============================================================================
+// 20-Range Reversal Strategy — TradingView (Pine Script v6)
+// ----------------------------------------------------------------------------
+// Built on trading-view/20-range.pine (highest high / lowest low of the last N
+// candles) plus a 20 EMA.
+//
+// BUY
+//   1. Signal candle A closes BELOW the EMA.
+//   2. A trades below the lower 20-range line (the lowest low of the N candles
+//      before it) and closes RED.
+//   3. The NEXT candle B closes back INSIDE the range (above that lower line)
+//      and closes GREEN.
+//   -> Long at the close of B (fills at the next open).
+//      Stop loss = $ amount, or (when 0) the LOW of candle B or the
+//      broken range line (stopAtCandle input);
+//      take profit = $500 from the fill. Once the trade is $200 in
+//      profit the stop moves to entry + $10 (break-even). $ amounts are per
+//      trade (all contracts); all are inputs. The break-even check uses closed
+//      bars, so it takes effect from the bar after the +$200 high is made.
+//      Shorts mirror this: stop = HIGH of the candle, break-even below entry.
+// SELL is the exact mirror: price above the EMA, candle A pokes above
+// the upper line and closes GREEN, B closes back below it and closes RED.
+//
+// Volatility filter: entries only when ATR (on candle B) is below a max value
+// (price points, e.g. 40 = 40 NQ points). Open trades are not affected.
+//
+// Strategies fill on the NEXT bar, so the entry price is the open after B.
+// Opposite signals reverse the position. Same-side signals are ignored while
+// already in a position on that side (the stop is not reset).
+// No commission/slippage by default.
+// ============================================================================
+strategy("20-Range Reversal Strategy", shorttitle = "20-Range Strat", overlay = true,
+     initial_capital = 100000, default_qty_type = strategy.fixed, default_qty_value = 1,
+     pyramiding = 0, margin_long = 0, margin_short = 0, commission_type = strategy.commission.cash_per_contract, commission_value = 0)
+
+// ============================== CONFIG ======================================
+rangeLen   = input.int(20, "Range period (candles)", minval = 2)
+emaLen     = input.int(20, "EMA period", minval = 1)
+tpUsd      = input.float(500, "Take profit ($ per trade)", minval = 1, step = 25)
+beTrigger  = input.float(200, "Move stop to break-even at profit ($ per trade)", minval = 0, step = 25)
+beOffset   = input.float(10, "Break-even stop = entry +/- ($ per trade)", minval = 0, step = 5)
+stopAtCandle = input.bool(true, "Stop at candle low/high (off = range line low/high); used when $ stop is 0")
+slUsd      = input.float(200, "Stop loss ($ per trade, 0 = use candle low/high)", minval = 0, step = 25)
+useAtrFilter = input.bool(true, "Only enter when ATR is below max")
+atrLen       = input.int(14, "ATR period", minval = 1)
+maxAtr       = input.float(30, "Max ATR (price points)", minval = 0, step = 1)
+useWindow    = input.bool(true, "Only enter in the time window")
+entryWindow  = input.session("1000-1600", "Entry window (ET) - from 30 min after NY open to close")
+closeAtEnd   = input.bool(true, "Close open trade when the window ends")
+useDayLimit  = input.bool(true, "Max daily loss")
+maxDayLoss   = input.float(300.0, "Max loss per day ($)", minval = 1, step = 25)
+allowLong  = input.bool(true, "Allow longs")
+allowShort = input.bool(true, "Allow shorts")
+showRange  = input.bool(true, "Plot range + EMA")
+// ============================================================================
+
+ema = ta.ema(close, emaLen)
+atr = ta.atr(atrLen)
+atrOk = not useAtrFilter or atr < maxAtr
+
+// Range lines as seen by candle A = the previous N candles (excluding A itself,
+// otherwise a candle could never trade below its own lowest low).
+lowerLine = ta.lowest(low, rangeLen)[1]
+upperLine = ta.highest(high, rangeLen)[1]
+
+green = close > open
+red   = close < open
+
+// Signal candle A (evaluated on its own bar, then read one bar later).
+longSetupA  = close < ema and low < lowerLine and red
+shortSetupA = close > ema and high > upperLine and green
+
+// Confirmation candle B (current bar) refers back to A.
+longSignal  = longSetupA[1] and green and close > lowerLine[1]
+shortSignal = shortSetupA[1] and red and close < upperLine[1]
+
+
+// -------- Daily loss limit (trading day rolls at 18:00 ET, the futures open) --
+rolled = time + 6 * 3600000
+dayKey = year(rolled, "America/New_York") * 10000 + month(rolled, "America/New_York") * 100 + dayofmonth(rolled, "America/New_York")
+var int   curDay     = na
+var float dayStartEq = strategy.initial_capital
+if na(curDay) or dayKey != curDay
+    curDay     := dayKey
+    dayStartEq := strategy.equity
+lossHit = useDayLimit and strategy.equity - dayStartEq <= -maxDayLoss
+
+inWindow    = not useWindow or not na(time(timeframe.period, entryWindow, "America/New_York"))
+canEnter    = inWindow and not lossHit and atrOk
+
+// Optional: also flatten when the window ends.
+if useWindow and closeAtEnd and not inWindow and strategy.position_size != 0
+    strategy.close_all("Window end")
+
+// Daily loss limit reached: flatten and stay out until the next trading day.
+if lossHit and strategy.position_size != 0
+    strategy.close_all("Daily loss limit")
+
+// Stop = $ amount, else candle B low/high or the range line; the target is
+// `tpUsd` dollars from the actual fill (strategy.exit profit=). Once a closed bar has
+// reached `beTrigger` dollars of profit the stop moves to entry +/- `beOffset`
+// dollars (per trade, all contracts); it only ever tightens.
+tick = syminfo.mintick
+// $ target -> ticks for strategy.exit(profit=): dollars / (point value x contracts) / tick.
+tpQty   = strategy.position_size != 0 ? math.abs(strategy.position_size) : strategy.default_entry_qty(close)
+tpTicks = tpUsd / (syminfo.pointvalue * tpQty) / tick
+// Range line = the 20-range line candle A broke (lowest low / highest high of
+// the N candles before A), so the stop sits just outside the range.
+longStop  = stopAtCandle ? low : lowerLine[1]
+shortStop = stopAtCandle ? high : upperLine[1]
+// $ stop -> price distance: dollars / (point value x contracts traded).
+slDist = slUsd / (syminfo.pointvalue * strategy.default_entry_qty(close))
+var float longSL = na
+var float shortSL = na
+
+// Entries only when not already on that side, so a repeat signal can't reset
+// (loosen) a stop that has already moved to break-even. Opposite signals still
+// reverse the position.
+if canEnter and allowLong and longSignal and strategy.position_size <= 0
+    longSL := slUsd > 0 ? close - slDist : longStop
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long exit", "Long", stop = longSL, profit = tpTicks)
+else if strategy.position_size > 0
+    entryPx = strategy.position_avg_price
+    if high >= entryPx + beTrigger / (syminfo.pointvalue * math.abs(strategy.position_size))
+        longSL := math.max(longSL, entryPx + beOffset / (syminfo.pointvalue * math.abs(strategy.position_size)))
+    strategy.exit("Long exit", "Long", stop = longSL, profit = tpTicks)
+
+if canEnter and allowShort and shortSignal and strategy.position_size >= 0
+    shortSL := slUsd > 0 ? close + slDist : shortStop
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short exit", "Short", stop = shortSL, profit = tpTicks)
+else if strategy.position_size < 0
+    entryPx = strategy.position_avg_price
+    if low <= entryPx - beTrigger / (syminfo.pointvalue * math.abs(strategy.position_size))
+        shortSL := math.min(shortSL, entryPx - beOffset / (syminfo.pointvalue * math.abs(strategy.position_size)))
+    strategy.exit("Short exit", "Short", stop = shortSL, profit = tpTicks)
+
+// -------- Trade levels: yellow stop loss, blue take profit -------------------
+// Drawn from the bar the entry fills until the bar the trade exits. The stop
+// line steps when the stop moves to break-even.
+var float slLine = na
+var float tpLine = na
+if strategy.position_size != 0
+    posQty = math.abs(strategy.position_size)
+    tpDist = tpUsd / (syminfo.pointvalue * posQty)
+    slLine := strategy.position_size > 0 ? longSL : shortSL
+    tpLine := strategy.position_avg_price + (strategy.position_size > 0 ? tpDist : -tpDist)
+inTrade = strategy.position_size != 0 or nz(strategy.position_size[1]) != 0
+plot(inTrade ? slLine : na, "Stop loss", color.yellow, 2, plot.style_linebr)
+plot(inTrade ? tpLine : na, "Take profit", color.blue, 2, plot.style_linebr)
+
+plot(showRange ? (bar_index + 1 >= rangeLen ? ta.highest(high, rangeLen) : na) : na, "Highest high", color.white, 1)
+plot(showRange ? (bar_index + 1 >= rangeLen ? ta.lowest(low, rangeLen) : na) : na, "Lowest low", color.white, 1)
+plot(showRange ? ema : na, "EMA", color.orange, 2)
+plot(atr, "ATR", color.yellow, display = display.data_window)
+
+plotshape(longSignal, "Long signal", shape.triangleup, location.belowbar, color.lime, size = size.small)
+plotshape(shortSignal, "Short signal", shape.triangledown, location.abovebar, color.red, size = size.small)

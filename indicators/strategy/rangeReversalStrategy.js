@@ -1,0 +1,515 @@
+// ============================================================================
+// 20-Range Reversal Strategy — Tradovate custom indicator
+// ----------------------------------------------------------------------------
+// Port of the TradingView "20-Range Reversal Strategy" (Pine v6). A Tradovate
+// custom indicator cannot place orders, so this one SIMULATES the strategy bar
+// by bar and draws what it would have done: signals, entry / stop / target
+// lines, exit labels and a running P&L HUD.
+//
+// BUY
+//   1. Signal candle A closes BELOW the EMA, trades below the lower range line
+//      (lowest low of the N candles BEFORE it) and closes RED.
+//   2. The NEXT candle B closes GREEN and back above that line.
+//   -> Long at the open of the bar after B.
+// SELL is the mirror: A closes above the EMA, pokes above the upper line and
+// closes GREEN; B closes RED back below it.
+//
+// EXITS (all $ amounts are per trade = all contracts, using `pointValue`)
+//   * Stop   = `slUsd` from B's CLOSE, or (slUsd = 0) the LOW/HIGH of candle B,
+//              or the broken range line when `stopAtCandle` is off.
+//   * Target = `tpUsd` from the fill.
+//   * Break-even: once a CLOSED bar reaches `beTrigger` of profit the stop moves
+//     to entry +/- `beOffset`, from the next bar on. It only ever tightens.
+//   * Window end: the trade is closed at the next open after the entry window.
+//   * Optional daily loss limit (trading day rolls at 18:00 ET).
+//   * An opposite signal reverses the position; a same-side signal while
+//     already in that position is ignored (the stop is not reset).
+//
+// FILTERS: entry window (default 10:00-16:00 ET), ATR below a max value,
+// long/short toggles.
+//
+// HOW FILLS ARE SIMULATED (same rules as TradingView's broker emulator)
+//   * Entries / window-end exits fill at the NEXT bar's open.
+//   * A stop or target already crossed at the open fills at the open.
+//   * When a bar touches both stop and target, the side nearer the open is
+//     assumed to have been hit first (open->high->low if the high is closer).
+//   * No commission or slippage.
+//
+// LIMITATIONS
+//   * This is a simulation drawn on the chart, not an auto-trader.
+//   * Signals on the LIVE candle can appear and disappear until it closes.
+//   * `pointValue` must match the contract (NQ 20, MNQ 2, ES 50, MES 5).
+//   * Prices are not rounded to the tick size.
+//   * `d.timestamp()` is assumed to be the candle OPEN time (entry window).
+//   * TradingView counterpart: trading-view/strategy/rangeReversalStrategy.pine (a real
+//     Pine `strategy`, so it has TradingView's full backtest report).
+//
+// State is kept per bar index (this.st[index]) so the live candle, which
+// Tradovate maps repeatedly, never double-counts. Depends only on
+// ./tools/predef, ./tools/meta and ./tools/graphics. EMA and ATR are computed
+// inline; timezone handled without Intl.
+// ============================================================================
+
+const predef = require("./tools/predef");
+const meta = require("./tools/meta");
+const { du, px, op } = require("./tools/graphics");
+
+// ============================== CONFIG ======================================
+const TRADE_DAY_ROLL_MIN = 18 * 60;   // daily-loss-limit day starts at 18:00 ET
+
+const SHOW_BLOCKED_SIGNALS = true;    // dim markers for signals the filters blocked
+const SHOW_EXIT_LABELS = true;        // "TP +$500" / "SL -$240" / "BE +$10" ...
+const SHOW_HUD = true;                // position + P&L readout, top-left
+
+const LONG_COLOR = "#22c55e";
+const SHORT_COLOR = "#ef4444";
+const STOP_LINE_COLOR = "#facc15";      // stop loss line - yellow
+const STOP_LINE_LIGHT = "#ca8a04";
+const TARGET_LINE_COLOR = "#3b82f6";    // take profit line - blue
+const TARGET_LINE_LIGHT = "#1d4ed8";
+const BLOCKED_COLOR = "#9ca3af";
+const MARKER_OPACITY = 0.9;
+const BLOCKED_OPACITY = 0.35;
+const LABEL_FONT_SIZE = 9;
+
+const HUD_ORIGIN = { cs: "frame", h: "left", v: "top" };
+const HUD_X = 12;
+const HUD_TOP = 30;                   // keep >= ~24 to clear Tradovate's title
+const HUD_LINE_H = 16;
+const HUD_FONT = 11;
+
+const DASHED = 3;                     // lineStyle index for a dashed plot
+// ============================================================================
+
+// -------- US Eastern time (DST-aware, no Intl dependency) -------------------
+function nthSundayOfMonth(year, monthIndex, n) {
+    const firstDow = new Date(Date.UTC(year, monthIndex, 1)).getUTCDay();
+    const firstSunday = 1 + ((7 - firstDow) % 7);
+    return firstSunday + (n - 1) * 7;
+}
+
+function easternOffsetHours(date) {
+    const y = date.getUTCFullYear();
+    const dstStart = Date.UTC(y, 2, nthSundayOfMonth(y, 2, 2), 7);  // 2nd Sun Mar 02:00 EST
+    const dstEnd = Date.UTC(y, 10, nthSundayOfMonth(y, 10, 1), 6);  // 1st Sun Nov 02:00 EDT
+    const t = date.getTime();
+    return (t >= dstStart && t < dstEnd) ? -4 : -5;
+}
+
+function dateKey(d) {
+    return d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+}
+
+function easternParts(date) {
+    const shifted = new Date(date.getTime() + easternOffsetHours(date) * 3600000);
+    const rolled = new Date(shifted.getTime() + (24 * 60 - TRADE_DAY_ROLL_MIN) * 60000);
+    return {
+        minutes: shifted.getUTCHours() * 60 + shifted.getUTCMinutes(),
+        tradeDayKey: dateKey(rolled)
+    };
+}
+
+// HHMM (e.g. 1000) -> minutes from midnight
+function hhmmToMinutes(v) {
+    const n = Math.round(v);
+    return Math.floor(n / 100) * 60 + (n % 100);
+}
+
+function inWindow(minutes, startMin, endMin) {
+    return startMin <= endMin
+        ? (minutes >= startMin && minutes < endMin)
+        : (minutes >= startMin || minutes < endMin);
+}
+
+function money(v) {
+    const sign = v < 0 ? "-" : "+";
+    const r = Math.round(Math.abs(v));
+    return sign + "$" + r.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function initialState() {
+    return {
+        ema: undefined,
+        atr: undefined,
+        trSum: 0,
+        trCount: 0,
+        close: undefined,
+        // candle-A setup + the range line it broke (read by the next bar)
+        longSetupA: false,
+        shortSetupA: false,
+        lowerLine: undefined,
+        upperLine: undefined,
+        // position: dir 1 long, -1 short, 0 flat
+        dir: 0,
+        entry: undefined,
+        stop: undefined,
+        target: undefined,
+        // orders to fill at the next open
+        pendingDir: 0,
+        pendingStop: undefined,
+        pendingClose: undefined,      // reason text, or undefined
+        // results
+        realized: 0,
+        trades: 0,
+        wins: 0,
+        tradeDayKey: undefined,
+        dayStartEq: 0
+    };
+}
+
+class RangeReversalStrategy {
+    init() {
+        this.bars = [];               // { h, l } per index
+        this.st = [];                 // state AFTER each bar, per index
+    }
+
+    // Lowest low / highest high of bars [from, to] inclusive.
+    extremes(from, to) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let k = from; k <= to; ++k) {
+            const b = this.bars[k];
+            if (!b) {
+                return undefined;
+            }
+            if (b.l < lo) lo = b.l;
+            if (b.h > hi) hi = b.h;
+        }
+        return { lo, hi };
+    }
+
+    map(d, index) {
+        const p = this.props;
+        const o = d.open();
+        const h = d.high();
+        const l = d.low();
+        const c = d.close();
+        const qty = Math.max(1, p.contracts);
+        const perPoint = p.pointValue * qty;          // $ per 1.0 price move
+        const usd = (v) => v / perPoint;              // $ -> price distance
+
+        this.bars[index] = { h, l };
+        const prev = this.st[index - 1] || initialState();
+        const s = Object.assign({}, prev);
+
+        const events = [];                            // exits on this bar
+        const pnlOf = (dir, entry, exit) => (exit - entry) * dir * perPoint;
+        const closeTrade = (price, reason) => {
+            const pnl = pnlOf(s.dir, s.entry, price);
+            s.realized += pnl;
+            s.trades += 1;
+            if (pnl > 0) s.wins += 1;
+            events.push({ dir: s.dir, price, reason, pnl });
+            s.dir = 0;
+            s.entry = s.stop = s.target = undefined;
+        };
+
+        // Remember the levels at the start of the bar for the trade plots.
+        let plotDir = s.dir;
+        let plotEntry = s.entry;
+        let plotStop = s.stop;
+        let plotTarget = s.target;
+
+        // ---- 1. Orders queued at the previous close fill at this open -------
+        if (s.pendingClose && s.dir !== 0) {
+            closeTrade(o, s.pendingClose);
+        }
+        s.pendingClose = undefined;
+
+        if (s.pendingDir !== 0) {
+            if (s.dir === -s.pendingDir) {
+                closeTrade(o, "REV");
+            }
+            s.dir = s.pendingDir;
+            s.entry = o;
+            s.stop = s.pendingStop;
+            s.target = o + s.dir * usd(p.tpUsd);
+            plotDir = s.dir;
+            plotEntry = s.entry;
+            plotStop = s.stop;
+            plotTarget = s.target;
+        }
+        s.pendingDir = 0;
+        s.pendingStop = undefined;
+
+        // ---- 2. Stop / target inside the bar ---------------------------------
+        if (s.dir !== 0) {
+            const stopReason = () =>
+                (s.stop - s.entry) * s.dir >= 0 ? "BE" : "SL";
+            const stopHitAtOpen = s.dir > 0 ? o <= s.stop : o >= s.stop;
+            const tgtHitAtOpen = s.dir > 0 ? o >= s.target : o <= s.target;
+            if (stopHitAtOpen) {
+                closeTrade(o, stopReason());
+            } else if (tgtHitAtOpen) {
+                closeTrade(o, "TP");
+            } else {
+                const stopHit = s.dir > 0 ? l <= s.stop : h >= s.stop;
+                const tgtHit = s.dir > 0 ? h >= s.target : l <= s.target;
+                // TradingView: if the high is nearer the open, the bar went
+                // open -> high -> low; otherwise open -> low -> high.
+                const highFirst = (h - o) <= (o - l);
+                const targetFirst = s.dir > 0 ? highFirst : !highFirst;
+                if (stopHit && tgtHit) {
+                    if (targetFirst) closeTrade(s.target, "TP");
+                    else closeTrade(s.stop, stopReason());
+                } else if (tgtHit) {
+                    closeTrade(s.target, "TP");
+                } else if (stopHit) {
+                    closeTrade(s.stop, stopReason());
+                }
+            }
+        }
+
+        // ---- 3. Indicators at the close --------------------------------------
+        const alpha = 2 / (p.emaLen + 1);
+        s.ema = prev.ema === undefined ? c : alpha * c + (1 - alpha) * prev.ema;
+
+        const tr = prev.close === undefined
+            ? h - l
+            : Math.max(h - l, Math.abs(h - prev.close), Math.abs(l - prev.close));
+        if (prev.trCount < p.atrLen) {
+            s.trCount = prev.trCount + 1;
+            s.trSum = prev.trSum + tr;
+            s.atr = s.trCount === p.atrLen ? s.trSum / p.atrLen : undefined;
+        } else {
+            s.atr = (prev.atr * (p.atrLen - 1) + tr) / p.atrLen;
+        }
+        s.close = c;
+
+        const N = p.rangeLen;
+        const prior = index >= N ? this.extremes(index - N, index - 1) : undefined;
+        const shown = index + 1 >= N ? this.extremes(index - N + 1, index) : undefined;
+
+        const green = c > o;
+        const red = c < o;
+        s.lowerLine = prior ? prior.lo : undefined;
+        s.upperLine = prior ? prior.hi : undefined;
+        s.longSetupA = !!prior && c < s.ema && l < prior.lo && red;
+        s.shortSetupA = !!prior && c > s.ema && h > prior.hi && green;
+
+        const longSignal = prev.longSetupA && green && c > prev.lowerLine;
+        const shortSignal = prev.shortSetupA && red && c < prev.upperLine;
+
+        // ---- 4. Filters --------------------------------------------------------
+        const et = easternParts(d.timestamp());
+        const windowOk = !p.useWindow ||
+            inWindow(et.minutes, hhmmToMinutes(p.windowStart), hhmmToMinutes(p.windowEnd));
+        const atrOk = !p.useAtrFilter || (s.atr !== undefined && s.atr < p.maxAtr);
+
+        const openPnl = s.dir !== 0 ? pnlOf(s.dir, s.entry, c) : 0;
+        const equity = s.realized + openPnl;
+        if (s.tradeDayKey !== et.tradeDayKey) {
+            s.tradeDayKey = et.tradeDayKey;
+            s.dayStartEq = equity;
+        }
+        const lossHit = p.useDayLimit && equity - s.dayStartEq <= -p.maxDayLoss;
+        const canEnter = windowOk && !lossHit && atrOk;
+
+        if (p.useWindow && p.closeAtEnd && !windowOk && s.dir !== 0) {
+            s.pendingClose = "EOW";
+        }
+        if (lossHit && s.dir !== 0) {
+            s.pendingClose = "DAY";
+        }
+
+        // ---- 5. Entries (fill next open) / break-even ------------------------
+        let takenLong = false;
+        let takenShort = false;
+        if (canEnter && p.allowLong && longSignal && s.dir <= 0) {
+            takenLong = true;
+            s.pendingDir = 1;
+            s.pendingStop = p.slUsd > 0 ? c - usd(p.slUsd)
+                : (p.stopAtCandle ? l : prev.lowerLine);
+        } else if (s.dir > 0 && h >= s.entry + usd(p.beTrigger)) {
+            s.stop = Math.max(s.stop, s.entry + usd(p.beOffset));
+        }
+
+        if (canEnter && p.allowShort && shortSignal && s.dir >= 0) {
+            takenShort = true;
+            s.pendingDir = -1;
+            s.pendingStop = p.slUsd > 0 ? c + usd(p.slUsd)
+                : (p.stopAtCandle ? h : prev.upperLine);
+        } else if (s.dir < 0 && l <= s.entry - usd(p.beTrigger)) {
+            s.stop = Math.min(s.stop, s.entry - usd(p.beOffset));
+        }
+
+        this.st[index] = s;
+
+        // ---- 6. Output -----------------------------------------------------------
+        const result = {};
+        if (p.showRange) {
+            if (shown) {
+                result.upper = shown.hi;
+                result.lower = shown.lo;
+            }
+            result.ema = s.ema;
+        }
+        if (p.showTrades && plotDir !== 0) {
+            result.tradeEntry = plotEntry;
+            // a stop moved at this close shows from the next bar, as it applies
+            result.tradeStop = plotStop;
+            result.tradeTarget = plotTarget;
+        }
+
+        const items = [];
+        if (takenLong) items.push(this.marker("sigL", index, l, 1, LONG_COLOR, MARKER_OPACITY));
+        else if (longSignal && SHOW_BLOCKED_SIGNALS) items.push(this.marker("sigL", index, l, 1, BLOCKED_COLOR, BLOCKED_OPACITY));
+        if (takenShort) items.push(this.marker("sigS", index, h, -1, SHORT_COLOR, MARKER_OPACITY));
+        else if (shortSignal && SHOW_BLOCKED_SIGNALS) items.push(this.marker("sigS", index, h, -1, BLOCKED_COLOR, BLOCKED_OPACITY));
+
+        if (SHOW_EXIT_LABELS && p.showTrades) {
+            events.forEach((e, i) => {
+                items.push(this.exitLabel("exit" + i, index, e));
+            });
+        }
+
+        if (SHOW_HUD && d.isLast()) {
+            this.hud(s, c, perPoint, atrOk, lossHit).forEach((it) => items.push(it));
+        }
+
+        // Assign graphics on every bar (false = nothing) so stale copies clear.
+        result.graphics = items.length ? { items } : false;
+        return result;
+    }
+
+    // Triangle under the low (long, pointing up) or over the high (short).
+    marker(key, index, price, dir, color, opacity) {
+        const half = 4;
+        const tip = 4;
+        const base = 12;
+        // In grid space, adding px moves DOWN, subtracting moves UP.
+        const y = (dist) => op(du(price), dir > 0 ? "+" : "-", px(dist));
+        const points = [
+            { x: op(du(index), "-", px(half)), y: y(base) },
+            { x: op(du(index), "+", px(half)), y: y(base) },
+            { x: du(index), y: y(tip) }
+        ];
+        return {
+            tag: "Shapes",
+            key,
+            primitives: [{ tag: "Polygon", points }],
+            fillStyle: { color, opacity }
+        };
+    }
+
+    exitLabel(key, index, e) {
+        const color = e.pnl > 0 ? LONG_COLOR : (e.pnl < 0 ? SHORT_COLOR : BLOCKED_COLOR);
+        return {
+            tag: "Text",
+            key,
+            point: { x: op(du(index), "+", px(6)), y: du(e.price) },
+            text: e.reason + " " + money(e.pnl),
+            style: { fontSize: LABEL_FONT_SIZE, fontWeight: "bold", fill: color },
+            textAlignment: "rightMiddle"
+        };
+    }
+
+    hud(s, close, perPoint, atrOk, lossHit) {
+        const p = this.props;
+        const GREY = "#d1d5db";
+        const lines = [];
+
+        if (s.dir !== 0) {
+            const open = (close - s.entry) * s.dir * perPoint;
+            lines.push({
+                text: (s.dir > 0 ? "LONG " : "SHORT ") + p.contracts + " @ " + s.entry.toFixed(2) +
+                    "   stop " + s.stop.toFixed(2) + "   tgt " + s.target.toFixed(2),
+                color: s.dir > 0 ? LONG_COLOR : SHORT_COLOR
+            });
+            lines.push({ text: "Open P&L " + money(open), color: open >= 0 ? LONG_COLOR : SHORT_COLOR });
+        } else if (s.pendingDir !== 0) {
+            lines.push({ text: (s.pendingDir > 0 ? "LONG" : "SHORT") + " at next open", color: s.pendingDir > 0 ? LONG_COLOR : SHORT_COLOR });
+        } else {
+            lines.push({ text: "FLAT", color: GREY });
+        }
+
+        const winPct = s.trades ? Math.round(100 * s.wins / s.trades) : 0;
+        lines.push({
+            text: "Trades " + s.trades + "   Win " + winPct + "%   Net " + money(s.realized),
+            color: s.realized >= 0 ? GREY : SHORT_COLOR
+        });
+        if (p.useAtrFilter) {
+            const atrTxt = s.atr === undefined ? "n/a" : s.atr.toFixed(2);
+            lines.push({
+                text: "ATR " + atrTxt + (atrOk ? " < " : " >= ") + p.maxAtr + (atrOk ? "" : "  (no entries)"),
+                color: atrOk ? GREY : "#eab308"
+            });
+        }
+        if (lossHit) {
+            lines.push({ text: "Daily loss limit hit", color: SHORT_COLOR });
+        }
+
+        return lines.map((ln, i) => ({
+            tag: "Text",
+            key: "hud" + i,
+            point: { x: px(HUD_X), y: px(HUD_TOP + i * HUD_LINE_H) },
+            text: ln.text,
+            style: { fontSize: HUD_FONT, fontWeight: "bold", fill: ln.color },
+            textAlignment: "rightMiddle",
+            global: true,
+            origin: HUD_ORIGIN
+        }));
+    }
+}
+
+module.exports = {
+    name: "rangeReversalStrategy",
+    description: "20-Range Reversal Strategy",
+    calculator: RangeReversalStrategy,
+    inputType: meta.InputType.BARS,
+    areaChoice: meta.AreaChoice.OVERLAY,
+    // Only predef.paramSpecs.period/number are used; everything else is the
+    // documented literal shape (a missing paramSpecs helper would stop the
+    // indicator from registering at all).
+    params: {
+        rangeLen: predef.paramSpecs.period(20),
+        emaLen: predef.paramSpecs.period(20),
+        pointValue: predef.paramSpecs.number(20, 0.5, 0.5),
+        contracts: predef.paramSpecs.number(1, 1, 1),
+        tpUsd: predef.paramSpecs.number(500, 25, 1),
+        slUsd: predef.paramSpecs.number(200, 25, 0),
+        stopAtCandle: { type: "boolean", def: true },
+        beTrigger: predef.paramSpecs.number(200, 25, 0),
+        beOffset: predef.paramSpecs.number(10, 5, 0),
+        useAtrFilter: { type: "boolean", def: true },
+        atrLen: predef.paramSpecs.period(14),
+        maxAtr: predef.paramSpecs.number(30, 1, 0),
+        useWindow: { type: "boolean", def: true },
+        windowStart: predef.paramSpecs.number(1000, 1, 0),
+        windowEnd: predef.paramSpecs.number(1600, 1, 0),
+        closeAtEnd: { type: "boolean", def: true },
+        useDayLimit: { type: "boolean", def: true },
+        maxDayLoss: predef.paramSpecs.number(300, 25, 1),
+        allowLong: { type: "boolean", def: true },
+        allowShort: { type: "boolean", def: true },
+        showRange: { type: "boolean", def: true },
+        showTrades: { type: "boolean", def: true }
+    },
+    plots: {
+        upper: { title: "Highest high" },
+        lower: { title: "Lowest low" },
+        ema: { title: "EMA" },
+        tradeEntry: { title: "Entry" },
+        tradeStop: { title: "Stop loss" },
+        tradeTarget: { title: "Take profit" }
+    },
+    schemeStyles: {
+        dark: {
+            upper: predef.styles.plot({ color: "#ffffff", lineWidth: 1 }),
+            lower: predef.styles.plot({ color: "#ffffff", lineWidth: 1 }),
+            ema: predef.styles.plot({ color: "#f97316", lineWidth: 2 }),
+            tradeEntry: predef.styles.plot({ color: "#9ca3af", lineWidth: 1, lineStyle: DASHED }),
+            tradeStop: predef.styles.plot({ color: STOP_LINE_COLOR, lineWidth: 2 }),
+            tradeTarget: predef.styles.plot({ color: TARGET_LINE_COLOR, lineWidth: 2 })
+        },
+        light: {
+            upper: predef.styles.plot({ color: "#374151", lineWidth: 1 }),
+            lower: predef.styles.plot({ color: "#374151", lineWidth: 1 }),
+            ema: predef.styles.plot({ color: "#ea580c", lineWidth: 2 }),
+            tradeEntry: predef.styles.plot({ color: "#6b7280", lineWidth: 1, lineStyle: DASHED }),
+            tradeStop: predef.styles.plot({ color: STOP_LINE_LIGHT, lineWidth: 2 }),
+            tradeTarget: predef.styles.plot({ color: TARGET_LINE_LIGHT, lineWidth: 2 })
+        }
+    },
+    tags: ["Custom Indicators"]
+};
