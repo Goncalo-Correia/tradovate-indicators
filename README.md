@@ -481,15 +481,22 @@ one **simulates** the strategy bar by bar and draws what it would have done.
 ### What it shows
 
 - Range lines (white) and EMA (orange).
-- Green ▲ / red ▼ markers on candle B for trades taken; grey markers for signals the
-  filters blocked (`SHOW_BLOCKED_SIGNALS`).
-- While a trade is open: entry (dashed grey), stop loss (**yellow**, steps at break-even)
-  and take profit (**blue**) lines. The TradingView strategy draws the same yellow / blue
-  lines from the bar the entry fills until the bar the trade exits.
+- A **green dot** under candle B (long) or a **red dot** over it (short) when the
+  strategy decides to enter; the trade fills at the next open. Signals the filters
+  blocked get no dot.
+- For each trade: a horizontal **yellow** stop-loss line (starting on candle B, where the
+  stop is decided; when the stop moves to break-even a new flat line starts at the new
+  level), a **blue** take-profit line and a thin grey entry line, both from the fill to
+  the exit. The TradingView strategy draws the same yellow / blue lines.
 - Exit labels: `TP`, `SL`, `BE`, `EOW` (window end), `REV` (reversed), `DAY` (loss
   limit), with the trade's P&L.
 - HUD (top-left): position, open P&L, trade count / win % / net, and the ATR filter
   state.
+
+The lines and dots are ordinary plots (with legend entries and colour pickers). The stop
+loss uses two plots, "Stop loss" and "Stop loss (alt)", that take turns so a change of
+level never draws a sloped joining line; give both the same colour if you restyle it. Exit
+labels are drawn from the last bar for the most recent `DRAW_BARS` (3000) bars.
 
 ### Parameters
 

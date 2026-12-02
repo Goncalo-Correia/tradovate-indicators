@@ -57,19 +57,23 @@ const { du, px, op } = require("./tools/graphics");
 // ============================== CONFIG ======================================
 const TRADE_DAY_ROLL_MIN = 18 * 60;   // daily-loss-limit day starts at 18:00 ET
 
-const SHOW_BLOCKED_SIGNALS = true;    // dim markers for signals the filters blocked
 const SHOW_EXIT_LABELS = true;        // "TP +$500" / "SL -$240" / "BE +$10" ...
 const SHOW_HUD = true;                // position + P&L readout, top-left
+const DRAW_BARS = 3000;               // exit labels drawn for the last N bars
+const DOT_OFFSET_ATR = 0.3;           // signal dot distance from the candle, x ATR
+
+// Trade levels and signal dots are PLOTS (plots render reliably in Tradovate;
+// per-bar graphics such as triangle markers did not). A line plot joins
+// consecutive values, so the stop loss is split over two plots (stopA/stopB)
+// that take turns: every new stop level starts in the other plot, which breaks
+// the line instead of drawing a slope. The new level also gets one point on
+// the bar where it was decided, so even a one-bar level shows as a flat line.
 
 const LONG_COLOR = "#22c55e";
 const SHORT_COLOR = "#ef4444";
 const STOP_LINE_COLOR = "#facc15";      // stop loss line - yellow
-const STOP_LINE_LIGHT = "#ca8a04";
 const TARGET_LINE_COLOR = "#3b82f6";    // take profit line - blue
-const TARGET_LINE_LIGHT = "#1d4ed8";
-const BLOCKED_COLOR = "#9ca3af";
-const MARKER_OPACITY = 0.9;
-const BLOCKED_OPACITY = 0.35;
+const ENTRY_LINE_COLOR = "#9ca3af";
 const LABEL_FONT_SIZE = 9;
 
 const HUD_ORIGIN = { cs: "frame", h: "left", v: "top" };
@@ -78,7 +82,6 @@ const HUD_TOP = 30;                   // keep >= ~24 to clear Tradovate's title
 const HUD_LINE_H = 16;
 const HUD_FONT = 11;
 
-const DASHED = 3;                     // lineStyle index for a dashed plot
 // ============================================================================
 
 // -------- US Eastern time (DST-aware, no Intl dependency) -------------------
@@ -149,6 +152,10 @@ function initialState() {
         pendingStop: undefined,
         pendingClose: undefined,      // reason text, or undefined
         // results
+        tradeSeq: 0,                  // trades opened so far (id source)
+        tradeId: undefined,           // id of the open trade
+        segCount: 0,                  // stop-line segments so far (A/B parity)
+        segKey: undefined,            // "tradeId:level" of the current segment
         realized: 0,
         trades: 0,
         wins: 0,
@@ -161,6 +168,7 @@ class RangeReversalStrategy {
     init() {
         this.bars = [];               // { h, l } per index
         this.st = [];                 // state AFTER each bar, per index
+        this.marks = [];              // exit events on each bar, per index
     }
 
     // Lowest low / highest high of bars [from, to] inclusive.
@@ -206,6 +214,7 @@ class RangeReversalStrategy {
 
         // Remember the levels at the start of the bar for the trade plots.
         let plotDir = s.dir;
+        let plotId = s.tradeId;
         let plotEntry = s.entry;
         let plotStop = s.stop;
         let plotTarget = s.target;
@@ -221,10 +230,13 @@ class RangeReversalStrategy {
                 closeTrade(o, "REV");
             }
             s.dir = s.pendingDir;
+            s.tradeSeq += 1;
+            s.tradeId = s.tradeSeq;
             s.entry = o;
             s.stop = s.pendingStop;
             s.target = o + s.dir * usd(p.tpUsd);
             plotDir = s.dir;
+            plotId = s.tradeId;
             plotEntry = s.entry;
             plotStop = s.stop;
             plotTarget = s.target;
@@ -333,8 +345,6 @@ class RangeReversalStrategy {
             s.stop = Math.min(s.stop, s.entry - usd(p.beOffset));
         }
 
-        this.st[index] = s;
-
         // ---- 6. Output -----------------------------------------------------------
         const result = {};
         if (p.showRange) {
@@ -344,64 +354,84 @@ class RangeReversalStrategy {
             }
             result.ema = s.ema;
         }
-        if (p.showTrades && plotDir !== 0) {
-            result.tradeEntry = plotEntry;
-            // a stop moved at this close shows from the next bar, as it applies
-            result.tradeStop = plotStop;
-            result.tradeTarget = plotTarget;
+        if (p.showTrades) {
+            if (plotDir !== 0) {
+                result.tradeEntry = plotEntry;
+                result.tradeTarget = plotTarget;
+            }
+
+            // Stop loss: level in force during this bar, in the plot of its
+            // segment; a different level decided at this close (break-even, or
+            // a new trade's stop) also gets a point here in the OTHER plot.
+            const stopVals = {};
+            if (plotDir !== 0) {
+                const key = plotId + ":" + plotStop;
+                if (key !== prev.segKey) {
+                    s.segCount = prev.segCount + 1;
+                    s.segKey = key;
+                }
+                stopVals[s.segCount % 2] = plotStop;
+            }
+            let nextId;
+            let nextStop;
+            if (s.pendingDir !== 0) {
+                nextId = s.tradeSeq + 1;
+                nextStop = s.pendingStop;
+            } else if (s.dir !== 0) {
+                nextId = s.tradeId;
+                nextStop = s.stop;
+            }
+            if (nextStop !== undefined && (nextId + ":" + nextStop) !== s.segKey) {
+                stopVals[(s.segCount + 1) % 2] = nextStop;
+            }
+            result.stopA = stopVals[0];
+            result.stopB = stopVals[1];
         }
+
+        // Green dot under the low (long) / red dot over the high (short) on the
+        // candle where the strategy decides to enter (fills at the next open).
+        const dotGap = DOT_OFFSET_ATR * (s.atr !== undefined ? s.atr : (h - l));
+        if (takenLong) result.buyDot = l - dotGap;
+        if (takenShort) result.sellDot = h + dotGap;
+
+        this.marks[index] = (SHOW_EXIT_LABELS && p.showTrades) ? events : [];
 
         const items = [];
-        if (takenLong) items.push(this.marker("sigL", index, l, 1, LONG_COLOR, MARKER_OPACITY));
-        else if (longSignal && SHOW_BLOCKED_SIGNALS) items.push(this.marker("sigL", index, l, 1, BLOCKED_COLOR, BLOCKED_OPACITY));
-        if (takenShort) items.push(this.marker("sigS", index, h, -1, SHORT_COLOR, MARKER_OPACITY));
-        else if (shortSignal && SHOW_BLOCKED_SIGNALS) items.push(this.marker("sigS", index, h, -1, BLOCKED_COLOR, BLOCKED_OPACITY));
-
-        if (SHOW_EXIT_LABELS && p.showTrades) {
-            events.forEach((e, i) => {
-                items.push(this.exitLabel("exit" + i, index, e));
-            });
+        if (d.isLast()) {
+            this.exitItems(index).forEach((it) => items.push(it));
+            if (SHOW_HUD) {
+                this.hud(s, c, perPoint, atrOk, lossHit).forEach((it) => items.push(it));
+            }
         }
 
-        if (SHOW_HUD && d.isLast()) {
-            this.hud(s, c, perPoint, atrOk, lossHit).forEach((it) => items.push(it));
-        }
+        this.st[index] = s;
 
         // Assign graphics on every bar (false = nothing) so stale copies clear.
         result.graphics = items.length ? { items } : false;
         return result;
     }
 
-    // Triangle under the low (long, pointing up) or over the high (short).
-    marker(key, index, price, dir, color, opacity) {
-        const half = 4;
-        const tip = 4;
-        const base = 12;
-        // In grid space, adding px moves DOWN, subtracting moves UP.
-        const y = (dist) => op(du(price), dir > 0 ? "+" : "-", px(dist));
-        const points = [
-            { x: op(du(index), "-", px(half)), y: y(base) },
-            { x: op(du(index), "+", px(half)), y: y(base) },
-            { x: du(index), y: y(tip) }
-        ];
-        return {
-            tag: "Shapes",
-            key,
-            primitives: [{ tag: "Polygon", points }],
-            fillStyle: { color, opacity }
-        };
-    }
-
-    exitLabel(key, index, e) {
-        const color = e.pnl > 0 ? LONG_COLOR : (e.pnl < 0 ? SHORT_COLOR : BLOCKED_COLOR);
-        return {
-            tag: "Text",
-            key,
-            point: { x: op(du(index), "+", px(6)), y: du(e.price) },
-            text: e.reason + " " + money(e.pnl),
-            style: { fontSize: LABEL_FONT_SIZE, fontWeight: "bold", fill: color },
-            textAlignment: "rightMiddle"
-        };
+    // Exit labels ("TP +$500", "BE +$10", ...) as global text from the last bar.
+    exitItems(last) {
+        const from = Math.max(0, last - DRAW_BARS + 1);
+        const items = [];
+        for (let i = from; i <= last; ++i) {
+            const exits = this.marks[i];
+            if (!exits) continue;
+            exits.forEach((e, j) => {
+                const color = e.pnl > 0 ? LONG_COLOR : (e.pnl < 0 ? SHORT_COLOR : ENTRY_LINE_COLOR);
+                items.push({
+                    tag: "Text",
+                    key: "exit" + i + "_" + j,
+                    point: { x: op(du(i), "+", px(6)), y: du(e.price) },
+                    text: e.reason + " " + money(e.pnl),
+                    style: { fontSize: LABEL_FONT_SIZE, fontWeight: "bold", fill: color },
+                    textAlignment: "rightMiddle",
+                    global: true
+                });
+            });
+        }
+        return items;
     }
 
     hud(s, close, perPoint, atrOk, lossHit) {
@@ -452,7 +482,24 @@ class RangeReversalStrategy {
     }
 }
 
-module.exports = {
+const lineStyle = (color, width) => predef.styles.plot({ color, lineWidth: width });
+
+// singleline for lines and dots for the signal marks, as in turtleBreakout.js;
+// if the bundled predef lacks singleline, fall back to the default plotter.
+const hasLine = predef.plotters && typeof predef.plotters.singleline === "function";
+const plotter = hasLine ? [
+    predef.plotters.singleline("upper"),
+    predef.plotters.singleline("lower"),
+    predef.plotters.singleline("ema"),
+    predef.plotters.singleline("tradeEntry"),
+    predef.plotters.singleline("tradeTarget"),
+    predef.plotters.singleline("stopA"),
+    predef.plotters.singleline("stopB"),
+    predef.plotters.dots("buyDot"),
+    predef.plotters.dots("sellDot")
+] : undefined;
+
+const exported = {
     name: "rangeReversalStrategy",
     description: "20-Range Reversal Strategy",
     calculator: RangeReversalStrategy,
@@ -490,26 +537,38 @@ module.exports = {
         lower: { title: "Lowest low" },
         ema: { title: "EMA" },
         tradeEntry: { title: "Entry" },
-        tradeStop: { title: "Stop loss" },
-        tradeTarget: { title: "Take profit" }
+        tradeTarget: { title: "Take profit" },
+        stopA: { title: "Stop loss" },
+        stopB: { title: "Stop loss (alt)" },
+        buyDot: { title: "Buy signal" },
+        sellDot: { title: "Sell signal" }
     },
     schemeStyles: {
         dark: {
-            upper: predef.styles.plot({ color: "#ffffff", lineWidth: 1 }),
-            lower: predef.styles.plot({ color: "#ffffff", lineWidth: 1 }),
-            ema: predef.styles.plot({ color: "#f97316", lineWidth: 2 }),
-            tradeEntry: predef.styles.plot({ color: "#9ca3af", lineWidth: 1, lineStyle: DASHED }),
-            tradeStop: predef.styles.plot({ color: STOP_LINE_COLOR, lineWidth: 2 }),
-            tradeTarget: predef.styles.plot({ color: TARGET_LINE_COLOR, lineWidth: 2 })
+            upper: lineStyle("#ffffff", 1),
+            lower: lineStyle("#ffffff", 1),
+            ema: lineStyle("#f97316", 2),
+            tradeEntry: lineStyle(ENTRY_LINE_COLOR, 1),
+            tradeTarget: lineStyle(TARGET_LINE_COLOR, 2),
+            stopA: lineStyle(STOP_LINE_COLOR, 2),
+            stopB: lineStyle(STOP_LINE_COLOR, 2),
+            buyDot: lineStyle(LONG_COLOR, 5),
+            sellDot: lineStyle(SHORT_COLOR, 5)
         },
         light: {
-            upper: predef.styles.plot({ color: "#374151", lineWidth: 1 }),
-            lower: predef.styles.plot({ color: "#374151", lineWidth: 1 }),
-            ema: predef.styles.plot({ color: "#ea580c", lineWidth: 2 }),
-            tradeEntry: predef.styles.plot({ color: "#6b7280", lineWidth: 1, lineStyle: DASHED }),
-            tradeStop: predef.styles.plot({ color: STOP_LINE_LIGHT, lineWidth: 2 }),
-            tradeTarget: predef.styles.plot({ color: TARGET_LINE_LIGHT, lineWidth: 2 })
+            upper: lineStyle("#374151", 1),
+            lower: lineStyle("#374151", 1),
+            ema: lineStyle("#ea580c", 2),
+            tradeEntry: lineStyle("#6b7280", 1),
+            tradeTarget: lineStyle("#1d4ed8", 2),
+            stopA: lineStyle("#ca8a04", 2),
+            stopB: lineStyle("#ca8a04", 2),
+            buyDot: lineStyle("#16a34a", 5),
+            sellDot: lineStyle("#dc2626", 5)
         }
     },
     tags: ["Custom Indicators"]
 };
+if (plotter) exported.plotter = plotter;
+
+module.exports = exported;
