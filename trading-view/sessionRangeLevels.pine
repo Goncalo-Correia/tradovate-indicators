@@ -47,8 +47,8 @@ maxBarMinutes  = input.int(60, "Max bar size (minutes)", minval = 1, tooltip = "
 showLabels     = input.bool(true, "Show labels")
 labelShowPrice = input.bool(false, "Show price in labels", tooltip = "\"PMH\" vs \"PMH 5812.25\"")
 labelOffset    = input.int(1, "Label offset (bars)", minval = 0)
-labelStagger   = input.bool(true, "Stagger labels into columns", tooltip = "One column per session, so overlapping levels (PMH/LOH) stay readable.")
-labelColumn    = input.int(5, "Label column spacing (bars)", minval = 0)
+labelPack      = input.bool(true, "Pack labels at the same price", tooltip = "Labels sit right at the line's end; labels sharing an exact price (often PMH/LOH) are placed side by side instead of on top of each other.")
+labelPackBars  = input.int(3, "Packed label spacing (bars)", minval = 0)
 lineWidth      = input.int(1, "Line width", minval = 1, maxval = 4)
 dashBars       = input.int(2, "Low dash length (bars)", minval = 1)
 
@@ -68,7 +68,7 @@ TRADE_DAY_ROLL_MIN = 18 * 60
 RTH_OPEN_MIN       = 9 * 60 + 30
 RTH_CLOSE_MIN      = 16 * 60
 
-// Dark / light colours and label columns (right-most = Asia).
+// Dark / light colours; *_COL = left-to-right order of labels packed at one price.
 ASIA_DARK   = #a855f7
 ASIA_LIGHT  = #7e22ce
 LONDON_DARK = #3b82f6
@@ -174,9 +174,15 @@ plot(loVal(showPrevUs, prevUsLo),      "Prev US Session Low",  color = usC,     
 // -------- Labels (recreated on the last bar only) ---------------------------
 var array<label> lbls = array.new<label>()
 
+// Labels already placed at the same price push this one further right.
 addLabel(float price, string txt, int column, color col) =>
     if not na(price)
-        x = bar_index + labelOffset + (labelStagger ? column * labelColumn : 0)
+        n = 0
+        if labelPack
+            for lb in lbls
+                if label.get_y(lb) == price
+                    n += 1
+        x = bar_index + labelOffset + n * labelPackBars
         t = labelShowPrice ? txt + " " + str.tostring(price, format.mintick) : txt
         array.push(lbls, label.new(x, price, t, style = label.style_label_left, color = color(na), textcolor = col, size = size.small, text_formatting = text.format_bold))
 
@@ -185,15 +191,16 @@ if barstate.islast
         label.delete(lb)
     array.clear(lbls)
     if showLabels and drawOk
-        if showAsia
-            addLabel(asiaHi, "ASH", ASIA_COL, ASIA_DARK)
-            addLabel(asiaLo, "ASL", ASIA_COL, ASIA_DARK)
-        if showLondon
-            addLabel(londonHi, "LOH", LONDON_COL, LONDON_DARK)
-            addLabel(londonLo, "LOL", LONDON_COL, LONDON_DARK)
-        if showPremarket
-            addLabel(pmHi, "PMH", PM_COL, PM_DARK)
-            addLabel(pmLo, "PML", PM_COL, PM_DARK)
+        // Same left-to-right order as the Tradovate version (column 0 first).
         if showPrevUs
             addLabel(prevUsHi, "PDH", US_COL, US_DARK)
             addLabel(prevUsLo, "PDL", US_COL, US_DARK)
+        if showPremarket
+            addLabel(pmHi, "PMH", PM_COL, PM_DARK)
+            addLabel(pmLo, "PML", PM_COL, PM_DARK)
+        if showLondon
+            addLabel(londonHi, "LOH", LONDON_COL, LONDON_DARK)
+            addLabel(londonLo, "LOL", LONDON_COL, LONDON_DARK)
+        if showAsia
+            addLabel(asiaHi, "ASH", ASIA_COL, ASIA_DARK)
+            addLabel(asiaLo, "ASL", ASIA_COL, ASIA_DARK)

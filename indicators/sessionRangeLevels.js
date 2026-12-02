@@ -2,7 +2,7 @@
 // Session Range Levels — Tradovate custom indicator
 // ----------------------------------------------------------------------------
 // Draws eight horizontal levels marking the high and low of each major trading
-// session, each with a short text label at the right edge so the lines can be
+// session, each with a short text label right at the line's end so the lines can be
 // told apart at a glance:
 //
 //   ASH / ASL  Asia session high / low          18:00 -> 03:00 ET
@@ -106,15 +106,17 @@ const MAX_BAR_MINUTES = 60;           // draw nothing on bars longer than this
 const SHOW_LABELS = true;
 const LABEL_SHOW_PRICE = false;       // "PMH" vs "PMH 5812.25"
 const LABEL_FONT_SIZE = 10;
-const LABEL_OFFSET_PX = 6;            // gap between the last bar and the first label
-const LABEL_COLUMN_PX = 30;           // horizontal stagger between session columns
-const LABEL_STAGGER = true;           // see note below
+const LABEL_OFFSET_PX = 6;            // gap between the line's end (last bar) and its label
+const LABEL_PACK_SAME_PRICE = true;   // see note below
+const LABEL_CHAR_PX = 7;              // approx. width of one bold LABEL_FONT_SIZE glyph
+const LABEL_GAP_PX = 5;               // gap between labels packed side by side
 
-// Labels are staggered into one horizontal column per session rather than being
-// nudged vertically: the pre-market window sits inside London's, so PMH and LOH
-// are often at the same price, and there is no way to convert a price gap into a
-// pixel gap without knowing the chart's zoom. Columns are scale-free and
-// deterministic. Set LABEL_STAGGER = false to stack them all at one x.
+// Every label sits right at the end of its line. The pre-market window sits
+// inside London's, so PMH and LOH are often at the SAME price and would print on
+// top of each other; labels sharing an exact price are therefore packed side by
+// side ("PMH LOH"), in SESSIONS `column` order. Labels at nearby-but-different
+// prices are left alone: a price gap cannot be turned into a pixel gap without
+// knowing the chart's zoom. Set LABEL_PACK_SAME_PRICE = false to disable.
 
 const LINE_WIDTH = 1;
 const DASHED = 3;                     // lineStyle index for a dashed plot
@@ -294,14 +296,20 @@ class SessionRangeLevels {
     }
 
     labels(d, entries) {
-        return entries.map(function (e) {
-            const column = LABEL_STAGGER ? e.session.column : 0;
+        // Pack labels at an identical price left-to-right in `column` order.
+        const sorted = entries.slice().sort(function (a, b) {
+            return a.session.column - b.session.column;
+        });
+        const usedPx = {};   // price -> pixels already taken by earlier labels
+        return sorted.map(function (e) {
             const text = LABEL_SHOW_PRICE ? e.text + " " + e.price : e.text;
+            const shift = LABEL_PACK_SAME_PRICE ? (usedPx[e.price] || 0) : 0;
+            usedPx[e.price] = shift + text.length * LABEL_CHAR_PX + LABEL_GAP_PX;
             return {
                 tag: "Text",
                 key: "lbl" + e.key,
                 point: {
-                    x: op(du(d.index()), "+", px(LABEL_OFFSET_PX + column * LABEL_COLUMN_PX)),
+                    x: op(du(d.index()), "+", px(LABEL_OFFSET_PX + shift)),
                     y: du(e.price)
                 },
                 text,

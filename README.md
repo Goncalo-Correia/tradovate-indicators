@@ -294,11 +294,12 @@ tomorrow's previous-session level.
 Plots, scheme styles and the on/off parameters are all derived from a single `SESSIONS`
 config array at the top of the file — adding or re-timing a session is a one-object edit.
 
-Labels are staggered into **one horizontal column per session** rather than being nudged
-apart vertically. Because pre-market sits inside London's window, `PMH` and `LOH` are
-often at the same price, and there is no way to convert a price gap into a pixel gap
-without knowing the chart's zoom at map time; columns are scale-free and deterministic.
-Set `LABEL_STAGGER = false` to stack them all at one x.
+Each label sits **right at the end of its line**. Because pre-market sits inside London's
+window, `PMH` and `LOH` are often at the exact same price, so labels sharing a price are
+packed side by side (`PMH LOH`) instead of printing on top of each other. Labels at
+nearby-but-different prices are left alone — there is no way to convert a price gap into
+a pixel gap without knowing the chart's zoom at map time. Set
+`LABEL_PACK_SAME_PRICE = false` to disable packing.
 
 ### Parameters
 
