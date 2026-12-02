@@ -491,8 +491,10 @@ one **simulates** the strategy bar by bar and draws what it would have done.
 - Exit labels: `TP`, `SL`, `BE`, `EOW` (window end), `REV` (reversed), `DAY` (loss
   limit), with the trade's P&L.
 - HUD (top-left): the detected contract and its $ per point (yellow warning if the
-  contract is unknown), position, open P&L, trade count / win % / net, and the ATR
-  filter state.
+  contract is unknown), position, open P&L, the session's trade count / win % / net,
+  and the ATR filter state. The session stats cover one trading day (18:00-18:00 ET):
+  `Today` once today has a closed trade, otherwise `Last session MM/DD` (the latest
+  earlier day with trades). They do not depend on how much history the chart loaded.
 
 The lines and dots are ordinary plots (with legend entries and colour pickers). The stop
 loss uses two plots, "Stop loss" and "Stop loss (alt)", that take turns so a change of

@@ -137,6 +137,13 @@ function dateKey(d) {
     return d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
 }
 
+// 20261201 -> "12/01"
+function dayLabel(key) {
+    const mm = Math.floor(key / 100) % 100;
+    const dd = key % 100;
+    return (mm < 10 ? "0" : "") + mm + "/" + (dd < 10 ? "0" : "") + dd;
+}
+
 function easternParts(date) {
     const shifted = new Date(date.getTime() + easternOffsetHours(date) * 3600000);
     const rolled = new Date(shifted.getTime() + (24 * 60 - TRADE_DAY_ROLL_MIN) * 60000);
@@ -242,7 +249,17 @@ function initialState() {
         trades: 0,
         wins: 0,
         tradeDayKey: undefined,
-        dayStartEq: 0
+        dayStartEq: 0,
+        // HUD stats per trading day (rolls at 18:00 ET): the current one and
+        // the last earlier one that had trades
+        sessKey: undefined,
+        sessTrades: 0,
+        sessWins: 0,
+        sessNet: 0,
+        lastKey: undefined,
+        lastTrades: 0,
+        lastWins: 0,
+        lastNet: 0
     };
 }
 
@@ -287,6 +304,19 @@ class RangeReversalStrategy {
         const prev = this.st[index - 1] || initialState();
         const s = Object.assign({}, prev);
 
+        // New trading day: keep the finished one (if it traded) for the HUD.
+        const et = easternParts(d.timestamp());
+        if (s.sessKey !== et.tradeDayKey) {
+            if (s.sessTrades > 0) {
+                s.lastKey = s.sessKey;
+                s.lastTrades = s.sessTrades;
+                s.lastWins = s.sessWins;
+                s.lastNet = s.sessNet;
+            }
+            s.sessKey = et.tradeDayKey;
+            s.sessTrades = s.sessWins = s.sessNet = 0;
+        }
+
         const events = [];                            // exits on this bar
         const pnlOf = (dir, entry, exit) => (exit - entry) * dir * perPoint;
         const closeTrade = (price, reason) => {
@@ -294,6 +324,9 @@ class RangeReversalStrategy {
             s.realized += pnl;
             s.trades += 1;
             if (pnl > 0) s.wins += 1;
+            s.sessTrades += 1;
+            if (pnl > 0) s.sessWins += 1;
+            s.sessNet += pnl;
             events.push({ dir: s.dir, price, reason, pnl });
             s.dir = 0;
             s.entry = s.stop = s.target = undefined;
@@ -390,7 +423,6 @@ class RangeReversalStrategy {
         const shortSignal = prev.shortSetupA && red && c < prev.upperLine;
 
         // ---- 4. Filters --------------------------------------------------------
-        const et = easternParts(d.timestamp());
         const windowOk = !p.useWindow ||
             inWindow(et.minutes, hhmmToMinutes(p.windowStart), hhmmToMinutes(p.windowEnd));
         const atrOk = !p.useAtrFilter || (s.atr !== undefined && s.atr < p.maxAtr);
@@ -542,11 +574,20 @@ class RangeReversalStrategy {
             lines.push({ text: "FLAT", color: GREY });
         }
 
-        const winPct = s.trades ? Math.round(100 * s.wins / s.trades) : 0;
-        lines.push({
-            text: "Trades " + s.trades + "   Win " + winPct + "%   Net " + money(s.realized),
-            color: s.realized >= 0 ? GREY : SHORT_COLOR
+        // Session stats: today's once it has a closed trade, else the last
+        // trading day that had any (not the whole loaded history).
+        const statLine = (label, n, w, net) => ({
+            text: label + "   Trades " + n + "   Win " + (n ? Math.round(100 * w / n) : 0) +
+                "%   Net " + money(net),
+            color: net >= 0 ? GREY : SHORT_COLOR
         });
+        if (s.sessTrades > 0) {
+            lines.push(statLine("Today", s.sessTrades, s.sessWins, s.sessNet));
+        } else if (s.lastTrades > 0) {
+            lines.push(statLine("Last session " + dayLabel(s.lastKey), s.lastTrades, s.lastWins, s.lastNet));
+        } else {
+            lines.push({ text: "No closed trades yet", color: GREY });
+        }
         if (p.useAtrFilter) {
             const atrTxt = s.atr === undefined ? "n/a" : s.atr.toFixed(2);
             lines.push({
