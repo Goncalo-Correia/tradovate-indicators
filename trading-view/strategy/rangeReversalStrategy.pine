@@ -14,10 +14,10 @@
 //   -> Long at the close of B (fills at the next open).
 //      Stop loss = $ amount, or (when 0) the LOW of candle B or the
 //      broken range line (stopAtCandle input);
-//      take profit = $500 from the fill. Once the trade is $200 in
+//      take profit = $200 from the fill. Once the trade is $100 in
 //      profit the stop moves to entry + $10 (break-even). $ amounts are per
 //      trade (all contracts); all are inputs. The break-even check uses closed
-//      bars, so it takes effect from the bar after the +$200 high is made.
+//      bars, so it takes effect from the bar after the +$100 high is made.
 //      Shorts mirror this: stop = HIGH of the candle, break-even below entry.
 // SELL is the exact mirror: price above the EMA, candle A pokes above
 // the upper line and closes GREEN, B closes back below it and closes RED.
@@ -29,6 +29,13 @@
 // Opposite signals reverse the position. Same-side signals are ignored while
 // already in a position on that side (the stop is not reset).
 // No commission/slippage by default.
+//
+// Alerts (sound / popup / phone): add an alert on this strategy with condition
+// "20-Range Strat" -> "alert() function calls only" (or "Order fills and
+// alert() function calls"). It fires once, at candle B's close, for every
+// signal that is actually taken (window, ATR and daily-loss filters passed),
+// with the side, the signal close and the planned stop / target. The entry
+// itself fills at the next open. Turn off with the "Signal alerts" input.
 // ============================================================================
 strategy("20-Range Reversal Strategy", shorttitle = "20-Range Strat", overlay = true,
      initial_capital = 100000, default_qty_type = strategy.fixed, default_qty_value = 1,
@@ -37,8 +44,8 @@ strategy("20-Range Reversal Strategy", shorttitle = "20-Range Strat", overlay = 
 // ============================== CONFIG ======================================
 rangeLen   = input.int(20, "Range period (candles)", minval = 2)
 emaLen     = input.int(20, "EMA period", minval = 1)
-tpUsd      = input.float(500, "Take profit ($ per trade)", minval = 1, step = 25)
-beTrigger  = input.float(200, "Move stop to break-even at profit ($ per trade)", minval = 0, step = 25)
+tpUsd      = input.float(200, "Take profit ($ per trade)", minval = 1, step = 25)
+beTrigger  = input.float(100, "Move stop to break-even at profit ($ per trade)", minval = 0, step = 25)
 beOffset   = input.float(10, "Break-even stop = entry +/- ($ per trade)", minval = 0, step = 5)
 stopAtCandle = input.bool(true, "Stop at candle low/high (off = range line low/high); used when $ stop is 0")
 slUsd      = input.float(200, "Stop loss ($ per trade, 0 = use candle low/high)", minval = 0, step = 25)
@@ -53,6 +60,7 @@ maxDayLoss   = input.float(300.0, "Max loss per day ($)", minval = 1, step = 25)
 allowLong  = input.bool(true, "Allow longs")
 allowShort = input.bool(true, "Allow shorts")
 showRange  = input.bool(true, "Plot range + EMA")
+useAlerts  = input.bool(true, "Signal alerts (alert() calls)")
 // ============================================================================
 
 ema = ta.ema(close, emaLen)
@@ -111,6 +119,12 @@ longStop  = stopAtCandle ? low : lowerLine[1]
 shortStop = stopAtCandle ? high : upperLine[1]
 // $ stop -> price distance: dollars / (point value x contracts traded).
 slDist = slUsd / (syminfo.pointvalue * strategy.default_entry_qty(close))
+// Alert text. The target is measured from B's close here; the real one is
+// tpUsd from the fill at the next open.
+signalMsg(side, sl, tp) =>
+    "20-Range " + side + " " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) +
+         " | SL " + str.tostring(sl, format.mintick) + " | TP ~" + str.tostring(tp, format.mintick) +
+         " | entry at next open"
 var float longSL = na
 var float shortSL = na
 
@@ -121,6 +135,8 @@ if canEnter and allowLong and longSignal and strategy.position_size <= 0
     longSL := slUsd > 0 ? close - slDist : longStop
     strategy.entry("Long", strategy.long)
     strategy.exit("Long exit", "Long", stop = longSL, profit = tpTicks)
+    if useAlerts
+        alert(signalMsg("LONG", longSL, close + tpTicks * tick), alert.freq_once_per_bar_close)
 else if strategy.position_size > 0
     entryPx = strategy.position_avg_price
     if high >= entryPx + beTrigger / (syminfo.pointvalue * math.abs(strategy.position_size))
@@ -131,6 +147,8 @@ if canEnter and allowShort and shortSignal and strategy.position_size >= 0
     shortSL := slUsd > 0 ? close + slDist : shortStop
     strategy.entry("Short", strategy.short)
     strategy.exit("Short exit", "Short", stop = shortSL, profit = tpTicks)
+    if useAlerts
+        alert(signalMsg("SHORT", shortSL, close - tpTicks * tick), alert.freq_once_per_bar_close)
 else if strategy.position_size < 0
     entryPx = strategy.position_avg_price
     if low <= entryPx - beTrigger / (syminfo.pointvalue * math.abs(strategy.position_size))

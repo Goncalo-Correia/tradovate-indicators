@@ -14,7 +14,9 @@
 // SELL is the mirror: A closes above the EMA, pokes above the upper line and
 // closes GREEN; B closes RED back below it.
 //
-// EXITS (all $ amounts are per trade = all contracts, using `pointValue`)
+// EXITS (all $ amounts are per trade = all contracts, converted to price with
+// the contract's $ per point: ES 50, MES 5, NQ 20, MNQ 2 - detected from the
+// chart; the `pointValueOverride` param overrides it when > 0)
 //   * Stop   = `slUsd` from B's CLOSE, or (slUsd = 0) the LOW/HIGH of candle B,
 //              or the broken range line when `stopAtCandle` is off.
 //   * Target = `tpUsd` from the fill.
@@ -38,7 +40,9 @@
 // LIMITATIONS
 //   * This is a simulation drawn on the chart, not an auto-trader.
 //   * Signals on the LIVE candle can appear and disappear until it closes.
-//   * `pointValue` must match the contract (NQ 20, MNQ 2, ES 50, MES 5).
+//   * $ per point is detected for ES / MES / NQ / MNQ only (POINT_VALUES).
+//     On any other symbol set `pointValueOverride`; until then the HUD warns
+//     and NQ's 20 is used.
 //   * Prices are not rounded to the tick size.
 //   * `d.timestamp()` is assumed to be the candle OPEN time (entry window).
 //   * TradingView counterpart: trading-view/strategy/rangeReversalStrategy.pine (a real
@@ -55,6 +59,36 @@ const meta = require("./tools/meta");
 const { du, px, op } = require("./tools/graphics");
 
 // ============================== CONFIG ======================================
+// Default value of every setting. Edit here to change what a NEWLY ADDED copy
+// of the indicator starts with; each one can also be changed per chart in the
+// indicator's settings. NOTE: an indicator already on a chart keeps the values
+// it saved, so after editing these either change them in its settings or
+// remove and re-add the indicator.
+const DEFAULTS = {
+    rangeLen: 20,            // range lookback (candles)
+    emaLen: 20,              // EMA period
+    pointValueOverride: 0,   // $ per point; 0 = auto (ES 50, MES 5, NQ 20, MNQ 2)
+    contracts: 1,            // contracts per trade ($ amounts are per trade)
+    tpUsd: 200,              // take profit, $ from the fill
+    slUsd: 200,              // stop loss, $ from candle B's close (0 = candle/range stop)
+    stopAtCandle: true,      // when slUsd is 0: candle B low/high (off = range line)
+    beTrigger: 100,          // move stop to break-even after $ of profit
+    beOffset: 10,            // break-even stop = entry +/- $
+    useAtrFilter: true,      // only enter while ATR < maxAtr
+    atrLen: 14,
+    maxAtr: 30,              // price points
+    useWindow: true,         // only enter inside the window
+    windowStart: 1000,       // ET, HHMM
+    windowEnd: 1600,         // ET, HHMM
+    closeAtEnd: true,        // close the trade when the window ends
+    useDayLimit: true,       // daily loss limit
+    maxDayLoss: 300,         // $
+    allowLong: true,
+    allowShort: true,
+    showRange: true,         // draw range lines + EMA
+    showTrades: true         // draw trade lines + exit labels
+};
+
 const TRADE_DAY_ROLL_MIN = 18 * 60;   // daily-loss-limit day starts at 18:00 ET
 
 const SHOW_EXIT_LABELS = true;        // "TP +$500" / "SL -$240" / "BE +$10" ...
@@ -78,7 +112,7 @@ const LABEL_FONT_SIZE = 9;
 
 const HUD_ORIGIN = { cs: "frame", h: "left", v: "top" };
 const HUD_X = 12;
-const HUD_TOP = 30;                   // keep >= ~24 to clear Tradovate's title
+const HUD_TOP = 64;                   // below Tradovate's chart toolbar buttons
 const HUD_LINE_H = 16;
 const HUD_FONT = 11;
 
@@ -130,6 +164,54 @@ function money(v) {
     return sign + "$" + r.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
+// $ per 1.0 price point, per contract. Tradovate's contractInfo gives the
+// product ("MNQ") and contract ("MNQZ6") but not the point value.
+const POINT_VALUES = { ES: 50, MES: 5, NQ: 20, MNQ: 2 };
+const FALLBACK_POINT_VALUE = 20;      // used (with a HUD warning) if unknown
+
+// Which of POINT_VALUES the chart's contract is. Tries contractInfo.product
+// ("MNQ") and contractInfo.contract ("MNQZ6", "MNQZ26"), ignoring case and any
+// exchange prefix ("CME:MNQ", "@MNQ", "/MNQ"). Longest names first, so MNQ is
+// never mistaken for NQ, nor MES for ES.
+const PRODUCTS_LONGEST_FIRST = Object.keys(POINT_VALUES).sort((x, y) => y.length - x.length);
+
+function productOf(info) {
+    if (!info) return undefined;
+    const names = [info.product, info.contract]
+        .map((v) => String(v || "").toUpperCase().replace(/^.*[:@/]/, "").trim())
+        .filter((v) => v.length > 0);
+    for (const name of names) {
+        for (const prod of PRODUCTS_LONGEST_FIRST) {
+            if (name === prod || new RegExp("^" + prod + "[FGHJKMNQUVXZ]\\d{1,2}$").test(name)) {
+                return prod;
+            }
+        }
+    }
+    return undefined;
+}
+
+function describeContract(info) {
+    if (!info) return "No contract info from Tradovate";
+    return "Contract " + (info.contract || "?") + " / product " + (info.product || "?") + " not recognised";
+}
+
+// { value, label, ok } - manual override, detected contract, or fallback.
+function resolvePointValue(manual, info) {
+    if (manual > 0) {
+        return { value: manual, label: "$" + manual + "/pt (manual override)", ok: true };
+    }
+    const prod = productOf(info);
+    if (prod) {
+        return { value: POINT_VALUES[prod], label: prod + "  $" + POINT_VALUES[prod] + "/pt (auto)", ok: true };
+    }
+    return {
+        value: FALLBACK_POINT_VALUE,
+        label: describeContract(info) + " - set pointValueOverride (using $" +
+            FALLBACK_POINT_VALUE + "/pt)",
+        ok: false
+    };
+}
+
 function initialState() {
     return {
         ema: undefined,
@@ -169,6 +251,7 @@ class RangeReversalStrategy {
         this.bars = [];               // { h, l } per index
         this.st = [];                 // state AFTER each bar, per index
         this.marks = [];              // exit events on each bar, per index
+        this.pv = undefined;          // resolved on the first map() call
     }
 
     // Lowest low / highest high of bars [from, to] inclusive.
@@ -193,7 +276,11 @@ class RangeReversalStrategy {
         const l = d.low();
         const c = d.close();
         const qty = Math.max(1, p.contracts);
-        const perPoint = p.pointValue * qty;          // $ per 1.0 price move
+        if (!this.pv || !this.pv.ok) {
+            // contractInfo may only be filled in after init(); retry until known.
+            this.pv = resolvePointValue(p.pointValueOverride, this.contractInfo);
+        }
+        const perPoint = this.pv.value * qty;         // $ per 1.0 price move
         const usd = (v) => v / perPoint;              // $ -> price distance
 
         this.bars[index] = { h, l };
@@ -439,6 +526,8 @@ class RangeReversalStrategy {
         const GREY = "#d1d5db";
         const lines = [];
 
+        lines.push({ text: this.pv.label, color: this.pv.ok ? GREY : "#eab308" });
+
         if (s.dir !== 0) {
             const open = (close - s.entry) * s.dir * perPoint;
             lines.push({
@@ -509,28 +598,30 @@ const exported = {
     // documented literal shape (a missing paramSpecs helper would stop the
     // indicator from registering at all).
     params: {
-        rangeLen: predef.paramSpecs.period(20),
-        emaLen: predef.paramSpecs.period(20),
-        pointValue: predef.paramSpecs.number(20, 0.5, 0.5),
-        contracts: predef.paramSpecs.number(1, 1, 1),
-        tpUsd: predef.paramSpecs.number(500, 25, 1),
-        slUsd: predef.paramSpecs.number(200, 25, 0),
-        stopAtCandle: { type: "boolean", def: true },
-        beTrigger: predef.paramSpecs.number(200, 25, 0),
-        beOffset: predef.paramSpecs.number(10, 5, 0),
-        useAtrFilter: { type: "boolean", def: true },
-        atrLen: predef.paramSpecs.period(14),
-        maxAtr: predef.paramSpecs.number(30, 1, 0),
-        useWindow: { type: "boolean", def: true },
-        windowStart: predef.paramSpecs.number(1000, 1, 0),
-        windowEnd: predef.paramSpecs.number(1600, 1, 0),
-        closeAtEnd: { type: "boolean", def: true },
-        useDayLimit: { type: "boolean", def: true },
-        maxDayLoss: predef.paramSpecs.number(300, 25, 1),
-        allowLong: { type: "boolean", def: true },
-        allowShort: { type: "boolean", def: true },
-        showRange: { type: "boolean", def: true },
-        showTrades: { type: "boolean", def: true }
+        rangeLen: predef.paramSpecs.period(DEFAULTS.rangeLen),
+        emaLen: predef.paramSpecs.period(DEFAULTS.emaLen),
+        // 0 = auto (ES/MES/NQ/MNQ). Renamed from `pointValue` so a value saved
+        // on the chart by an earlier version (20) does not override detection.
+        pointValueOverride: predef.paramSpecs.number(DEFAULTS.pointValueOverride, 0.5, 0),
+        contracts: predef.paramSpecs.number(DEFAULTS.contracts, 1, 1),
+        tpUsd: predef.paramSpecs.number(DEFAULTS.tpUsd, 25, 1),
+        slUsd: predef.paramSpecs.number(DEFAULTS.slUsd, 25, 0),
+        stopAtCandle: { type: "boolean", def: DEFAULTS.stopAtCandle },
+        beTrigger: predef.paramSpecs.number(DEFAULTS.beTrigger, 25, 0),
+        beOffset: predef.paramSpecs.number(DEFAULTS.beOffset, 5, 0),
+        useAtrFilter: { type: "boolean", def: DEFAULTS.useAtrFilter },
+        atrLen: predef.paramSpecs.period(DEFAULTS.atrLen),
+        maxAtr: predef.paramSpecs.number(DEFAULTS.maxAtr, 1, 0),
+        useWindow: { type: "boolean", def: DEFAULTS.useWindow },
+        windowStart: predef.paramSpecs.number(DEFAULTS.windowStart, 1, 0),
+        windowEnd: predef.paramSpecs.number(DEFAULTS.windowEnd, 1, 0),
+        closeAtEnd: { type: "boolean", def: DEFAULTS.closeAtEnd },
+        useDayLimit: { type: "boolean", def: DEFAULTS.useDayLimit },
+        maxDayLoss: predef.paramSpecs.number(DEFAULTS.maxDayLoss, 25, 1),
+        allowLong: { type: "boolean", def: DEFAULTS.allowLong },
+        allowShort: { type: "boolean", def: DEFAULTS.allowShort },
+        showRange: { type: "boolean", def: DEFAULTS.showRange },
+        showTrades: { type: "boolean", def: DEFAULTS.showTrades }
     },
     plots: {
         upper: { title: "Highest high" },

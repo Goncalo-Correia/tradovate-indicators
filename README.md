@@ -490,8 +490,9 @@ one **simulates** the strategy bar by bar and draws what it would have done.
   the exit. The TradingView strategy draws the same yellow / blue lines.
 - Exit labels: `TP`, `SL`, `BE`, `EOW` (window end), `REV` (reversed), `DAY` (loss
   limit), with the trade's P&L.
-- HUD (top-left): position, open P&L, trade count / win % / net, and the ATR filter
-  state.
+- HUD (top-left): the detected contract and its $ per point (yellow warning if the
+  contract is unknown), position, open P&L, trade count / win % / net, and the ATR
+  filter state.
 
 The lines and dots are ordinary plots (with legend entries and colour pickers). The stop
 loss uses two plots, "Stop loss" and "Stop loss (alt)", that take turns so a change of
@@ -500,15 +501,20 @@ labels are drawn from the last bar for the most recent `DRAW_BARS` (3000) bars.
 
 ### Parameters
 
+All defaults live in the `DEFAULTS` object at the top of the script's CONFIG section;
+edit them there or per chart in the indicator's settings. An indicator already on a
+chart keeps its saved values when the code is replaced, so after changing `DEFAULTS`
+edit them in its settings or remove and re-add it.
+
 | Param | Default | Meaning |
 |---|---|---|
 | `rangeLen` / `emaLen` | 20 / 20 | Range lookback (candles) and EMA period |
-| `pointValue` | 20 | $ per point per contract — **set for your contract** (NQ 20, MNQ 2, ES 50, MES 5) |
+| `pointValueOverride` | 0 (auto) | $ per point per contract. **0 = detected from the chart** for ES (50), MES (5), NQ (20) and MNQ (2); enter a value to override, or for any other contract |
 | `contracts` | 1 | Contracts per trade (all `$` amounts are per trade) |
-| `tpUsd` | 500 | Take profit |
+| `tpUsd` | 200 | Take profit |
 | `slUsd` | 200 | Fixed stop in $ from candle B's close; 0 = structural stop (`stopAtCandle`) |
 | `stopAtCandle` | on | Stop at candle B's low/high; off = the broken range line |
-| `beTrigger` / `beOffset` | 200 / 10 | Break-even trigger and offset |
+| `beTrigger` / `beOffset` | 100 / 10 | Break-even trigger and offset |
 | `useAtrFilter` / `atrLen` / `maxAtr` | on / 14 / 30 | Enter only while ATR < max (price points) |
 | `useWindow` / `windowStart` / `windowEnd` | on / 1000 / 1600 | Entry window, ET, as HHMM |
 | `closeAtEnd` | on | Close the trade when the window ends |
@@ -523,6 +529,12 @@ labels are drawn from the last bar for the most recent `DRAW_BARS` (3000) bars.
   and when a bar touches both, the side nearer the open is assumed hit first. No
   commission or slippage; prices are not rounded to the tick.
 - Signals on the **live candle** can appear and disappear until it closes.
+- **No sound in Tradovate.** Custom indicators cannot play audio or raise a Tradovate
+  alert. For a sound / popup / phone notification use the TradingView strategy: create
+  an alert on it with the condition *"alert() function calls only"*. It fires once at
+  candle B's close for every taken signal (same filters as the entries), e.g.
+  `20-Range LONG MNQZ2026 @ 21500.25 | SL 21400.25 | TP ~21750.25 | entry at next open`.
+  The `Signal alerts` input turns it off.
 - The plotted range lines include the current candle (as in the Pine original), while
   the signal uses the previous N candles, so candle A appears to touch the line rather
   than break it.
@@ -535,7 +547,9 @@ labels are drawn from the last bar for the most recent `DRAW_BARS` (3000) bars.
 2. Create a new indicator and paste the contents of
    [`indicators/strategy/rangeReversalStrategy.js`](indicators/strategy/rangeReversalStrategy.js).
 3. Save, then add **"20-Range Reversal Strategy"** to an intraday chart (it overlays on
-   the price pane) and set `pointValue` for the contract.
+   the price pane). On ES, MES, NQ or MNQ the $ amounts adapt to the contract by
+   themselves — the first HUD line shows what was detected (e.g. `MNQ  $2/pt`). On any
+   other contract, set `pointValueOverride`.
 
 ## Turtle Breakout
 
