@@ -20,8 +20,8 @@
 //   * Stop   = `slUsd` from B's CLOSE, or (slUsd = 0) the LOW/HIGH of candle B,
 //              or the broken range line when `stopAtCandle` is off.
 //   * Target = `tpUsd` from the fill.
-//   * Break-even: once a CLOSED bar reaches `beTrigger` of profit the stop moves
-//     to entry +/- `beOffset`, from the next bar on. It only ever tightens.
+//   * Break-even: once a CLOSED bar reaches `beTriggerUsd` of profit the stop moves
+//     to entry +/- `beOffsetUsd`, from the next bar on. It only ever tightens.
 //   * Window end: the trade is closed at the next open after the entry window.
 //   * Optional daily loss limit (trading day rolls at 18:00 ET).
 //   * An opposite signal reverses the position; a same-side signal while
@@ -71,9 +71,9 @@ const DEFAULTS = {
     contracts: 1,            // contracts per trade ($ amounts are per trade)
     tpUsd: 200,              // take profit, $ from the fill
     slUsd: 200,              // stop loss, $ from candle B's close (0 = candle/range stop)
-    stopAtCandle: true,      // when slUsd is 0: candle B low/high (off = range line)
-    beTrigger: 100,          // move stop to break-even after $ of profit
-    beOffset: 10,            // break-even stop = entry +/- $
+    stopAtCandle: false,     // when slUsd is 0: candle B low/high (off = range line)
+    beTriggerUsd: 50,        // move stop to break-even after $ of profit
+    beOffsetUsd: 10,         // break-even stop = entry +/- $
     useAtrFilter: true,      // only enter while ATR < maxAtr
     atrLen: 14,
     maxAtr: 30,              // price points
@@ -82,7 +82,7 @@ const DEFAULTS = {
     windowEnd: 1600,         // ET, HHMM
     closeAtEnd: true,        // close the trade when the window ends
     useDayLimit: true,       // daily loss limit
-    maxDayLoss: 300,         // $
+    maxDayLoss: 400,         // $
     allowLong: true,
     allowShort: true,
     showRange: true,         // draw range lines + EMA
@@ -451,8 +451,8 @@ class RangeReversalStrategy {
             s.pendingDir = 1;
             s.pendingStop = p.slUsd > 0 ? c - usd(p.slUsd)
                 : (p.stopAtCandle ? l : prev.lowerLine);
-        } else if (s.dir > 0 && h >= s.entry + usd(p.beTrigger)) {
-            s.stop = Math.max(s.stop, s.entry + usd(p.beOffset));
+        } else if (s.dir > 0 && h >= s.entry + usd(p.beTriggerUsd)) {
+            s.stop = Math.max(s.stop, s.entry + usd(p.beOffsetUsd));
         }
 
         if (canEnter && p.allowShort && shortSignal && s.dir >= 0) {
@@ -460,8 +460,8 @@ class RangeReversalStrategy {
             s.pendingDir = -1;
             s.pendingStop = p.slUsd > 0 ? c + usd(p.slUsd)
                 : (p.stopAtCandle ? h : prev.upperLine);
-        } else if (s.dir < 0 && l <= s.entry - usd(p.beTrigger)) {
-            s.stop = Math.min(s.stop, s.entry - usd(p.beOffset));
+        } else if (s.dir < 0 && l <= s.entry - usd(p.beTriggerUsd)) {
+            s.stop = Math.min(s.stop, s.entry - usd(p.beOffsetUsd));
         }
 
         // ---- 6. Output -----------------------------------------------------------
@@ -655,8 +655,10 @@ const exported = {
         tpUsd: predef.paramSpecs.number(DEFAULTS.tpUsd, 25, 1),
         slUsd: predef.paramSpecs.number(DEFAULTS.slUsd, 25, 0),
         stopAtCandle: { type: "boolean", def: DEFAULTS.stopAtCandle },
-        beTrigger: predef.paramSpecs.number(DEFAULTS.beTrigger, 25, 0),
-        beOffset: predef.paramSpecs.number(DEFAULTS.beOffset, 5, 0),
+        // Renamed from beTrigger/beOffset so values saved by an earlier
+        // version (trigger $100) do not override the current defaults.
+        beTriggerUsd: predef.paramSpecs.number(DEFAULTS.beTriggerUsd, 25, 0),
+        beOffsetUsd: predef.paramSpecs.number(DEFAULTS.beOffsetUsd, 5, 0),
         useAtrFilter: { type: "boolean", def: DEFAULTS.useAtrFilter },
         atrLen: predef.paramSpecs.period(DEFAULTS.atrLen),
         maxAtr: predef.paramSpecs.number(DEFAULTS.maxAtr, 1, 0),

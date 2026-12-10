@@ -474,7 +474,7 @@ one **simulates** the strategy bar by bar and draws what it would have done.
 - **Target:** `$` amount from the fill. **Break-even:** once a closed bar reaches the
   trigger profit, the stop moves to entry ± offset and only ever tightens.
 - **Filters:** entry window (default 10:00–16:00 ET, trade closed at the next open after
-  it ends), ATR below a maximum, long/short toggles, daily loss limit (on by default, $300; day
+  it ends), ATR below a maximum, long/short toggles, daily loss limit (on by default, $400; day
   rolls at 18:00 ET).
 - Opposite signals reverse the position; a same-side signal while already in that
   position is ignored.
@@ -516,12 +516,12 @@ edit them in its settings or remove and re-add it.
 | `contracts` | 1 | Contracts per trade (all `$` amounts are per trade) |
 | `tpUsd` | 200 | Take profit |
 | `slUsd` | 200 | Fixed stop in $ from candle B's close; 0 = structural stop (`stopAtCandle`) |
-| `stopAtCandle` | on | Stop at candle B's low/high; off = the broken range line |
-| `beTrigger` / `beOffset` | 100 / 10 | Break-even trigger and offset |
+| `stopAtCandle` | off | Stop at candle B's low/high; off = the broken range line |
+| `beTriggerUsd` / `beOffsetUsd` | 50 / 10 | Break-even trigger and offset |
 | `useAtrFilter` / `atrLen` / `maxAtr` | on / 14 / 30 | Enter only while ATR < max (price points) |
 | `useWindow` / `windowStart` / `windowEnd` | on / 1000 / 1600 | Entry window, ET, as HHMM |
 | `closeAtEnd` | on | Close the trade when the window ends |
-| `useDayLimit` / `maxDayLoss` | on / 300 | Daily loss limit |
+| `useDayLimit` / `maxDayLoss` | on / 400 | Daily loss limit |
 | `allowLong` / `allowShort` | on / on | Direction toggles |
 | `showRange` / `showTrades` | on / on | Draw range + EMA / trade lines and exit labels |
 

@@ -14,10 +14,10 @@
 //   -> Long at the close of B (fills at the next open).
 //      Stop loss = $ amount, or (when 0) the LOW of candle B or the
 //      broken range line (stopAtCandle input);
-//      take profit = $200 from the fill. Once the trade is $100 in
+//      take profit = $200 from the fill. Once the trade is $50 in
 //      profit the stop moves to entry + $10 (break-even). $ amounts are per
 //      trade (all contracts); all are inputs. The break-even check uses closed
-//      bars, so it takes effect from the bar after the +$100 high is made.
+//      bars, so it takes effect from the bar after the +$50 high is made.
 //      Shorts mirror this: stop = HIGH of the candle, break-even below entry.
 // SELL is the exact mirror: price above the EMA, candle A pokes above
 // the upper line and closes GREEN, B closes back below it and closes RED.
@@ -45,9 +45,9 @@ strategy("20-Range Reversal Strategy", shorttitle = "20-Range Strat", overlay = 
 rangeLen   = input.int(20, "Range period (candles)", minval = 2)
 emaLen     = input.int(20, "EMA period", minval = 1)
 tpUsd      = input.float(200, "Take profit ($ per trade)", minval = 1, step = 25)
-beTrigger  = input.float(100, "Move stop to break-even at profit ($ per trade)", minval = 0, step = 25)
+beTrigger  = input.float(50, "Move stop to break-even at profit ($ per trade)", minval = 0, step = 25)
 beOffset   = input.float(10, "Break-even stop = entry +/- ($ per trade)", minval = 0, step = 5)
-stopAtCandle = input.bool(true, "Stop at candle low/high (off = range line low/high); used when $ stop is 0")
+stopAtCandle = input.bool(false, "Stop at candle low/high (off = range line low/high); used when $ stop is 0")
 slUsd      = input.float(200, "Stop loss ($ per trade, 0 = use candle low/high)", minval = 0, step = 25)
 useAtrFilter = input.bool(true, "Only enter when ATR is below max")
 atrLen       = input.int(14, "ATR period", minval = 1)
@@ -56,7 +56,7 @@ useWindow    = input.bool(true, "Only enter in the time window")
 entryWindow  = input.session("1000-1600", "Entry window (ET) - from 30 min after NY open to close")
 closeAtEnd   = input.bool(true, "Close open trade when the window ends")
 useDayLimit  = input.bool(true, "Max daily loss")
-maxDayLoss   = input.float(300.0, "Max loss per day ($)", minval = 1, step = 25)
+maxDayLoss   = input.float(400.0, "Max loss per day ($)", minval = 1, step = 25)
 allowLong  = input.bool(true, "Allow longs")
 allowShort = input.bool(true, "Allow shorts")
 showRange  = input.bool(true, "Plot range + EMA")
