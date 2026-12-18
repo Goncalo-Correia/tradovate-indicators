@@ -27,6 +27,9 @@ Both strategies also have a **NinjaTrader 8** port —
 [`ninja-trader/strategy/rangeReversalStrategy.cs`](ninja-trader/strategy/rangeReversalStrategy.cs) and
 [`ninja-trader/strategy/turtleBreakoutStrategy.cs`](ninja-trader/strategy/turtleBreakoutStrategy.cs),
 real NinjaScript strategies for the Strategy Analyzer (see their sections below).
+[`ninja-trader/strategy/turtleBreakoutBracketsStrategy.cs`](ninja-trader/strategy/turtleBreakoutBracketsStrategy.cs)
+is a NinjaTrader-only variant of Turtle Breakout with optional take profit, stop loss and
+break-even brackets.
 
 ## Scalp-Pro Meter (PSR)
 
@@ -635,6 +638,25 @@ max(ATR stop, lower level) re-sent every bar, and a market exit at 16:00 ET.
 The 16:00 exit is sent at the close of the candle ending at 16:00 and fills at the next
 candle's open, so the chart needs the ETH template (on RTH-only hours that candle is the
 next morning).
+
+### NinjaTrader 8: Turtle Breakout with brackets
+
+[`ninja-trader/strategy/turtleBreakoutBracketsStrategy.cs`](ninja-trader/strategy/turtleBreakoutBracketsStrategy.cs)
+(class `TurtleBreakoutBracketsStrategy`, NinjaTrader only) is `TurtleBreakoutStrategy`
+plus optional brackets. $ amounts are per trade (all contracts), converted with the
+instrument's point value. With every bracket at 0 (the defaults) it trades exactly like
+`TurtleBreakoutStrategy`.
+
+| Param | Default | Meaning |
+|---|---|---|
+| Take profit ($) | 0 = off | Limit at fill + $ |
+| Stop loss ($) | 0 = ATR stop | Fixed stop at fill − $, replacing the ATR stop |
+| Break-even trigger ($) | 0 = off | Once a closed candle's high reaches fill + $, the stop moves up from the next candle |
+| Break-even stop ($) | 0 | Break-even stop = fill + $ |
+
+The lower-level exit and the 16:00 ET close still apply: the live stop is the highest of
+the fixed stop, the break-even stop (once armed) and the lower level. Install and
+backtest it like `TurtleBreakoutStrategy` above.
 
 ### Notes / limitations
 
