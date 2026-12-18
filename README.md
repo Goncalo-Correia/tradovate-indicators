@@ -23,6 +23,11 @@ in TradingView they are real Pine `strategy()` scripts with TradingView's backte
 report. Every Tradovate indicator has a TradingView port; paste a `.pine` file into
 TradingView's Pine Editor to use it.
 
+Both strategies also have a **NinjaTrader 8** port —
+[`ninja-trader/strategy/rangeReversalStrategy.cs`](ninja-trader/strategy/rangeReversalStrategy.cs) and
+[`ninja-trader/strategy/turtleBreakoutStrategy.cs`](ninja-trader/strategy/turtleBreakoutStrategy.cs),
+real NinjaScript strategies for the Strategy Analyzer (see their sections below).
+
 ## Scalp-Pro Meter (PSR)
 
 [`indicators/scalpProMeter.js`](indicators/scalpProMeter.js) ·
@@ -554,45 +559,87 @@ edit them in its settings or remove and re-add it.
    themselves — the first HUD line shows what was detected (e.g. `MNQ  $2/pt`). On any
    other contract, set `pointValueOverride`.
 
+### NinjaTrader 8 (backtesting)
+
+[`ninja-trader/strategy/rangeReversalStrategy.cs`](ninja-trader/strategy/rangeReversalStrategy.cs)
+is a NinjaScript strategy (class `RangeReversalStrategy`) with the same rules and
+defaults as the Pine version. It places real orders, so NinjaTrader's **Strategy
+Analyzer** can backtest and optimize it. The $ amounts use the instrument's own point
+value, so there is no `pointValueOverride`.
+
+1. Copy the file to `Documents\NinjaTrader 8\bin\Custom\Strategies\`.
+2. **New → NinjaScript Editor**, press **F5** to compile.
+3. **New → Strategy Analyzer**: pick `RangeReversalStrategy`, the instrument (e.g. MNQ),
+   a minute timeframe and the ETH trading hours (`CME US Index Futures ETH`), then **Run**.
+
+Differences from TradingView: same-bar stop-vs-target fills use NinjaTrader's backtest
+engine (set *Order fill resolution* to *High* for tick-accurate fills); the entry window
+uses the bar's open time, derived for minute/second bars (tick/range/volume bars use the
+close time); signal alerts (Alerts window + sound) fire only in real time.
+
 ## Turtle Breakout
 
 [`indicators/strategy/turtleBreakout.js`](indicators/strategy/turtleBreakout.js) ·
-TradingView: [`trading-view/strategy/turtleBreakout.pine`](trading-view/strategy/turtleBreakout.pine)
+TradingView: [`trading-view/strategy/turtleBreakout.pine`](trading-view/strategy/turtleBreakout.pine) ·
+NinjaTrader 8: [`ninja-trader/strategy/turtleBreakoutStrategy.cs`](ninja-trader/strategy/turtleBreakoutStrategy.cs)
 
 A port of the "Turtle Breakout - Revelio" Pine script, with every lookback counted in
 **candles of the chart** instead of trading days. Long-only; the Tradovate version draws
-the system, the TradingView version is a `strategy()` that backtests it.
+the system, the TradingView `strategy()` and the NinjaTrader strategy trade it.
 
 ### Rules
 
-- **Entry:** a candle trades above the highest high of the previous `entryPeriod`
-  candles.
+- **Entry window:** new trades only from 10:00 ET (30 minutes after the New York open)
+  until 16:00 ET, Monday to Friday.
+- **Entry:** a candle inside the window trades above the **upper level** (highest high of
+  the previous `entryPeriod` candles).
 - **Stop:** entry price − `atrMult` × ATR (Wilder, through the previous closed candle),
   fixed for the whole trade.
-- **Exit:** the lowest low of the previous `exitPeriod` candles; the trade exits at
-  whichever of stop / exit band is higher.
-- **Day-trading mode:** flat at the close (16:30 ET), re-enter from the open (18:00 ET)
-  if the trade is still valid, flat over the weekend.
+- **Exit:** the **lower level** (lowest low of the previous `exitPeriod` candles); the
+  trade exits at whichever of stop / lower level is higher.
+- **Session close:** an open trade is closed at 16:00 ET and is **not** re-opened when the
+  market reopens. The next trade needs a fresh breakout inside the next window.
 
 ### What it shows
 
-Entry band (teal), exit band (orange), the active exit level (red, only while long), and
-entry / exit dots.
+Upper level (teal), lower level (orange), an EMA (gold, display only — it does not
+filter trades), the active exit level (red, only while in a trade), and entry / exit dots.
 
 ### Parameters
 
 | Param | Default | Meaning |
 |---|---|---|
-| `entryPeriod` / `exitPeriod` | 20 / 10 | Entry and exit lookbacks (candles) |
+| `entryPeriod` / `exitPeriod` | 20 / 10 | Upper / lower level lookbacks (candles) |
 | `atrPeriod` / `atrMult` | 20 / 2 | ATR stop |
-| `dayTrading` | on | Flat at close, re-enter at open, flat weekends |
-| `closeHour` / `closeMinute` | 16 / 30 | Daily close (ET) |
-| `openHour` / `openMinute` | 18 / 0 | Daily open (ET) |
+| `emaPeriod` | 20 | EMA length (display only) |
+| `startHour` / `startMinute` | 10 / 0 | First candle open allowed to enter (ET) |
+| `flatHour` / `flatMinute` | 16 / 0 | Session close: no entries, open trade closed (ET) |
+
+The session params have new names (they used to be `closeHour`/`openHour`…) because
+Tradovate keeps a chart's saved param values when the code is replaced; the old 16:30
+close would otherwise override the new 16:00 default.
+
+### NinjaTrader 8 (backtesting)
+
+[`ninja-trader/strategy/turtleBreakoutStrategy.cs`](ninja-trader/strategy/turtleBreakoutStrategy.cs)
+(class `TurtleBreakoutStrategy`) places real orders with the same rules and defaults:
+a buy stop at the upper level with the ATR stop measured from the fill, then a stop at
+max(ATR stop, lower level) re-sent every bar, and a market exit at 16:00 ET.
+
+1. Copy the file to `Documents\NinjaTrader 8\bin\Custom\Strategies\`.
+2. **New → NinjaScript Editor**, press **F5** to compile.
+3. **New → Strategy Analyzer**: pick `TurtleBreakoutStrategy`, the instrument, a minute
+   timeframe and the ETH trading hours (`CME US Index Futures ETH`), then **Run**. Keep
+   *Exit on session close* off.
+
+The 16:00 exit is sent at the close of the candle ending at 16:00 and fills at the next
+candle's open, so the chart needs the ETH template (on RTH-only hours that candle is the
+next morning).
 
 ### Notes / limitations
 
-- With day-trading mode on, use a regular 1/5/15/30-minute chart that includes
-  electronic trading hours; tick/range charts are not supported in that mode.
+- Use a regular 1/5/15/30-minute chart that includes electronic trading hours;
+  tick/range charts are not supported.
 - Bar timestamps are assumed to be candle **open** times (`TIMESTAMP_IS_OPEN`).
 - The TradingView strategy fills through TradingView's broker emulator: stop orders fill
   on a touch (the Tradovate simulation needs a strict break), and a few same-candle

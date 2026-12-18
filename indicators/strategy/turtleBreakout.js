@@ -1,34 +1,42 @@
 // ============================================================================
 // Turtle Breakout — Tradovate custom indicator
 // ----------------------------------------------------------------------------
-// Port of the "Turtle Breakout - Revelio" Pine script, with ONE change: every
-// lookback is counted in CANDLES of the chart, not in trading days.
+// Port of the "Turtle Breakout - Revelio" Pine script, with every lookback
+// counted in CANDLES of the chart, not in trading days.
 //
 // Long-only breakout system:
-//   Entry : a candle trades above the highest high of the previous N candles.
-//   Stop  : entry price - atrMult x ATR, fixed for the whole trade
-//           (ATR over `atrPeriod` candles, Wilder smoothing, through the
-//           previous closed candle).
-//   Exit  : lowest low of the previous M candles. The trade exits at whichever
-//           of (stop, exit band) is HIGHER.
-//   Day-trading mode: flat at CLOSE (16:30 ET), re-enter from OPEN (18:00 ET)
-//           if the trade is still valid, flat over the weekend (Fri close ->
-//           Sun open).
+//   Window: new trades only from START (10:00 ET, 30 min after the New York
+//           open) until FLAT (16:00 ET), Monday to Friday.
+//   Entry : a candle inside the window trades above the UPPER LEVEL (highest
+//           high of the previous N candles). Fill = max(upper level, open).
+//   Stop  : fill - atrMult x ATR, fixed for the whole trade (ATR over
+//           `atrPeriod` candles, Wilder smoothing, through the previous closed
+//           candle).
+//   Exit  : the LOWER LEVEL (lowest low of the previous M candles). The trade
+//           exits at whichever of (stop, lower level) is HIGHER. On the
+//           breakout candle only the ATR stop is live.
+//   Session close: an open trade is closed at the close of the candle that
+//           reaches FLAT (16:00 ET) and is NOT re-opened when the market
+//           reopens. The signal resets, so the next trade needs a fresh
+//           breakout inside the next window.
 //
-// This is an indicator: it draws, it does not place orders.
+// This is an indicator: it draws, it does not place orders. The same rules
+// trade for real in trading-view/strategy/turtleBreakout.pine and
+// ninja-trader/strategy/turtleBreakoutStrategy.cs.
 //
-// Plots: Entry band (teal), Exit band (orange), Active exit (red, only while
-// the signal is long), Entry dot (green), Exit dot (red). Dots need
-// predef.plotters.singleline; if the bundled predef lacks it, the default line
-// plotter is used and the dots are not drawn.
+// Plots: Upper level (teal), Lower level (orange), EMA (gold, display only -
+// it does not filter trades), Active exit (red, only while in a trade), Entry
+// dot (green), Exit dot (red). Dots need predef.plotters.singleline; if the
+// bundled predef lacks it, the default line plotter is used and the dots are
+// not drawn.
 //
 // Limitations:
-//   - Use a regular 1/5/15/30-minute chart when day-trading mode is on: the
-//     close candle is found from the bar spacing (smallest gap between bar
-//     timestamps). Tick/range charts are not supported in that mode.
+//   - Use a regular 1/5/15/30-minute chart: the session-close candle is found
+//     from the bar spacing (smallest gap between bar timestamps). Tick/range
+//     charts are not supported.
 //   - `d.timestamp()` is assumed to be the candle OPEN time (TIMESTAMP_IS_OPEN).
-//   - No candle shading (Pine's bgcolor has no plot equivalent here).
-//   - ET/DST is hand-rolled (no Intl), no holiday calendar.
+//   - ET/DST is hand-rolled (no Intl), no holiday calendar. If no candle
+//     reaches FLAT (early close), the trade is closed at the next candle's open.
 // ============================================================================
 
 const predef = require("./tools/predef");
@@ -37,6 +45,7 @@ const meta = require("./tools/meta");
 // ============================== CONFIG ======================================
 const ENTRY_COLOR = "#26A69A";
 const EXIT_COLOR = "#FF9800";
+const EMA_COLOR = "#FFD700";
 const STOP_COLOR = "#F23645";
 const MARK_BUY_COLOR = "#00E676";
 const MARK_SELL_COLOR = "#F23645";
@@ -73,9 +82,9 @@ class TurtleBreakout {
         this.M = Math.max(2, this.props.exitPeriod);
         this.atrLen = Math.max(2, this.props.atrPeriod);
         this.mult = this.props.atrMult;
-        this.dayTrading = !!this.props.dayTrading;
-        this.closeMin = this.props.closeHour * 60 + this.props.closeMinute;
-        this.openMin = this.props.openHour * 60 + this.props.openMinute;
+        this.emaLen = Math.max(1, this.props.emaPeriod);
+        this.startMin = this.props.startHour * 60 + this.props.startMinute;
+        this.flatMin = this.props.flatHour * 60 + this.props.flatMinute;
 
         // Per-candle history keyed by map()'s index (idempotent on re-runs).
         this.highs = [];
@@ -89,22 +98,17 @@ class TurtleBreakout {
     freshState() {
         return {
             atr: undefined, atrSum: 0, atrCount: 0, prevClose: undefined,
-            signalLong: false, held: false, stop: undefined,
-            deadline: undefined, marked: false
+            ema: undefined,
+            long: false, stop: undefined, deadline: undefined
         };
     }
 
-    // First wall-clock close (Mon-Fri) strictly after `wall`.
-    deadlineFor(wall) {
+    // Monday-Friday, candle open in [start, flat).
+    inWindow(wall) {
         const w = new Date(wall);
+        const dow = w.getUTCDay();
         const mins = w.getUTCHours() * 60 + w.getUTCMinutes();
-        let day = Math.floor(wall / DAY_MS) * DAY_MS + (mins >= this.closeMin ? DAY_MS : 0);
-        for (;;) {
-            const dow = new Date(day).getUTCDay();
-            if (dow !== 0 && dow !== 6) break;
-            day += DAY_MS;
-        }
-        return day + this.closeMin * 60000;
+        return dow !== 0 && dow !== 6 && mins >= this.startMin && mins < this.flatMin;
     }
 
     map(d, index) {
@@ -148,85 +152,58 @@ class TurtleBreakout {
         }
         s.prevClose = close;
 
+        // EMA (display only), seeded with the first close.
+        const alpha = 2 / (this.emaLen + 1);
+        s.ema = s.ema === undefined ? close : alpha * close + (1 - alpha) * s.ema;
+
         let entryMark, exitMark;
 
         if (entryLevel !== undefined && exitLevel !== undefined && prevAtr !== undefined) {
             const wall = wallMs(date);
-            const w = new Date(wall);
-            const nyMin = w.getUTCHours() * 60 + w.getUTCMinutes();
-            const dow = w.getUTCDay();
             const barEnd = this.barMs !== undefined
                 ? (TIMESTAMP_IS_OPEN ? wall + this.barMs : wall) : wall;
+            const wasLong = s.long;
 
-            const allowed = !this.dayTrading || (
-                (nyMin < this.closeMin || nyMin >= this.openMin) &&
-                dow !== 6 &&
-                !(dow === 0 && nyMin < this.openMin) &&
-                !(dow === 5 && nyMin >= this.closeMin));
-
-            const wasLong = s.signalLong;
-            const breakout = !wasLong && high > entryLevel;
-            let exitEvent = false;
-            let signalExit;
-
-            if (breakout) {
-                s.marked = false;
-                s.stop = Math.max(entryLevel, open) - this.mult * prevAtr;
-                s.signalLong = true;
-                exitEvent = low < s.stop;
+            if (wasLong && wall >= s.deadline) {
+                // Missed the scheduled close (session break / gap): out at the open.
+                exitMark = open;
+                s.long = false;
             } else if (wasLong) {
-                exitEvent = low < Math.max(s.stop, exitLevel);
-            }
-            if (exitEvent) {
-                signalExit = wasLong ? Math.min(open, Math.max(s.stop, exitLevel)) : s.stop;
-                s.signalLong = false;
-            }
-
-            // Missed scheduled close (gap / weekend): bar opens at or after deadline.
-            if (this.dayTrading && s.held && s.deadline !== undefined && wall >= s.deadline) {
-                s.held = false;
-            }
-            let shadeHeld = s.held;
-            if (!s.held && allowed) {
-                const entryEvent = breakout;
-                const reentryEvent = wasLong && open >= Math.max(s.stop, exitLevel);
-                if (entryEvent || reentryEvent) {
-                    if (!s.marked) {
-                        entryMark = breakout ? Math.max(entryLevel, open) : open;
-                        s.marked = true;
-                    }
-                    s.held = true;
-                    s.deadline = this.deadlineFor(wall);
+                const level = Math.max(s.stop, exitLevel);
+                if (low < level) {
+                    exitMark = Math.min(open, level);
+                    s.long = false;
                 }
-            }
-            shadeHeld = s.held;
-
-            if (s.held) {
-                if (exitEvent) {
-                    s.held = false;
-                } else if (this.dayTrading && s.deadline !== undefined && barEnd >= s.deadline) {
-                    s.held = false;   // scheduled close at the end of this candle
+            } else if (this.inWindow(wall) && high > entryLevel) {
+                const fill = Math.max(entryLevel, open);
+                entryMark = fill;
+                s.stop = fill - this.mult * prevAtr;
+                s.long = true;
+                s.deadline = Math.floor(wall / DAY_MS) * DAY_MS + this.flatMin * 60000;
+                if (low < s.stop) {
+                    exitMark = s.stop;
+                    s.long = false;
                 }
             }
 
-            if (exitEvent) {
-                // If already flat by schedule the signal still ends at the level.
-                exitMark = shadeHeld ? signalExit : Math.max(s.stop, exitLevel);
-                s.marked = false;
+            // Scheduled close at the end of the candle that reaches FLAT.
+            if (s.long && barEnd >= s.deadline) {
+                exitMark = close;
+                s.long = false;
             }
         }
 
         this.snaps[index] = s;
 
-        const activeStop = s.signalLong ? Math.max(s.stop, exitLevel !== undefined ? exitLevel : s.stop) : undefined;
-        const out = {
+        const activeStop = s.long ? Math.max(s.stop, exitLevel !== undefined ? exitLevel : s.stop) : undefined;
+        return {
             entryBand: entryLevel,
             exitBand: exitLevel,
+            ema: s.ema,
             activeStop,
             entryMark,
             exitMark
         };
-        return out;
     }
 }
 
@@ -241,29 +218,43 @@ const hasLine = predef.plotters && typeof predef.plotters.singleline === "functi
 const plotter = hasLine ? [
     predef.plotters.singleline("entryBand"),
     predef.plotters.singleline("exitBand"),
+    predef.plotters.singleline("ema"),
     predef.plotters.singleline("activeStop"),
     predef.plotters.dots("entryMark"),
     predef.plotters.dots("exitMark")
 ] : undefined;
 
+const styles = {
+    entryBand: lineStyle(ENTRY_COLOR),
+    exitBand: lineStyle(EXIT_COLOR),
+    ema: lineStyle(EMA_COLOR),
+    activeStop: lineStyle(STOP_COLOR),
+    entryMark: dotStyle(MARK_BUY_COLOR),
+    exitMark: dotStyle(MARK_SELL_COLOR)
+};
+
 const exported = {
     name: "turtleBreakout",
     description: "Turtle Breakout (N-candle high entry, M-candle low exit, ATR stop)",
     calculator: TurtleBreakout,
+    // Session params are NEW names on purpose: Tradovate keeps an instance's
+    // saved param values when its code is replaced, so reusing the old
+    // closeHour/closeMinute (16:30) would silently override the 16:00 default.
     params: {
         entryPeriod: intParam(20, 2, 400),
         exitPeriod: intParam(10, 2, 400),
         atrPeriod: predef.paramSpecs.period(20),
         atrMult: { type: "number", def: 2, restrictions: { min: 0.5, max: 20, step: 0.5 } },
-        dayTrading: { type: "boolean", def: true },
-        closeHour: intParam(16, 0, 23),
-        closeMinute: intParam(30, 0, 59),
-        openHour: intParam(18, 0, 23),
-        openMinute: intParam(0, 0, 59)
+        emaPeriod: predef.paramSpecs.period(20),
+        startHour: intParam(10, 0, 23),
+        startMinute: intParam(0, 0, 59),
+        flatHour: intParam(16, 0, 23),
+        flatMinute: intParam(0, 0, 59)
     },
     plots: {
-        entryBand: { title: "Entry band" },
-        exitBand: { title: "Exit band" },
+        entryBand: { title: "Upper level" },
+        exitBand: { title: "Lower level" },
+        ema: { title: "EMA" },
         activeStop: { title: "Active exit" },
         entryMark: { title: "Entry" },
         exitMark: { title: "Exit" }
@@ -272,20 +263,8 @@ const exported = {
     areaChoice: meta.AreaChoice.OVERLAY,
     tags: ["Custom Indicators"],
     schemeStyles: {
-        dark: {
-            entryBand: lineStyle(ENTRY_COLOR),
-            exitBand: lineStyle(EXIT_COLOR),
-            activeStop: lineStyle(STOP_COLOR),
-            entryMark: dotStyle(MARK_BUY_COLOR),
-            exitMark: dotStyle(MARK_SELL_COLOR)
-        },
-        light: {
-            entryBand: lineStyle(ENTRY_COLOR),
-            exitBand: lineStyle(EXIT_COLOR),
-            activeStop: lineStyle(STOP_COLOR),
-            entryMark: dotStyle(MARK_BUY_COLOR),
-            exitMark: dotStyle(MARK_SELL_COLOR)
-        }
+        dark: styles,
+        light: styles
     }
 };
 if (plotter) exported.plotter = plotter;
